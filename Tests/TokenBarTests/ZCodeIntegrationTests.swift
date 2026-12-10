@@ -25,7 +25,7 @@ struct ZCodeIntegrationTests {
         #expect(SpeedSummaryPresentation.title(for: .codex) == "生成速度")
         let metric = StatusBarMetricPresentation(metric: .todayAverageSpeed,
             snapshot: nil, quota: nil, platform: .zcode)
-        #expect(metric.detailText?.contains("今日平均响应速率") == true)
+        #expect(metric.detailText?.contains("今日全体平均响应速率") == true)
         #expect(metric.detailText?.contains("含首 Token 等待") == true)
     }
 

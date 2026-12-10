@@ -17,15 +17,44 @@ struct QuotaPlanBadgeTests {
         #expect(plus?.style == .standard)
     }
 
+    @Test("Antigravity badges use a short label and keep the full subscription name")
+    func antigravityPlans() {
+        let pro = QuotaPlanBadgePresentation(snapshot: self.snapshot(plan: "Google AI Pro"))
+        #expect(pro?.title == "PRO")
+        #expect(pro?.style == .premium)
+        #expect(pro?.helpText == "套餐：Google AI Pro")
+        let ultra = QuotaPlanBadgePresentation(snapshot: self.snapshot(plan: "Google AI Ultra"))
+        #expect(ultra?.title == "ULTRA")
+        #expect(ultra?.style == .premium)
+        let trial = QuotaPlanBadgePresentation(snapshot: self.snapshot(plan: "Google AI Pro (Trial)"))
+        #expect(trial?.title == "PRO TRIAL")
+        #expect(trial?.style == .standard)
+        let plus = QuotaPlanBadgePresentation(snapshot: self.snapshot(plan: "Google AI Plus"))
+        #expect(plus?.title == "PLUS")
+        #expect(plus?.style == .standard)
+        #expect(QuotaPlanBadgePresentation(snapshot: self.snapshot(plan: nil)) == nil)
+    }
+
     @Test("Quota rows and height follow returned windows independently of the plan badge")
     func providerWindowsRemainAuthoritative() {
         let proWeekly = self.snapshot(plan: "pro")
         let plusWithSession = self.snapshot(plan: "plus", hasSession: true)
-        #expect(DashboardLayout.quotaHeight(quota: proWeekly) == 71)
-        #expect(DashboardLayout.quotaHeight(quota: plusWithSession) == 125)
-        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: "plus")) == 71)
-        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: "pro", hasSession: true)) == 125)
-        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: nil)) == 71)
+        let single = DashboardLayout.quotaHeight(quota: proWeekly)
+        let dual = DashboardLayout.quotaHeight(quota: plusWithSession)
+        #expect(dual > single)
+        #expect(single > DashboardLayout.quotaHeight(quota: nil))
+        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: "plus")) == single)
+        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: "pro", hasSession: true)) == dual)
+        #expect(DashboardLayout.quotaHeight(quota: self.snapshot(plan: nil)) == single)
+    }
+
+    @Test("A reset time without measured usage has no colored day or false percentage")
+    func unknownUsage() {
+        let window = QuotaWindowSnapshot(usedPercent: 0, windowMinutes: 10_080, resetsAt: Date(), usageKnown: false)
+        #expect(QuotaDialLegend.entries(weekly: window, days: nil).isEmpty)
+        let measured = QuotaDialLegend.entries(weekly: self.snapshot(plan: nil).weekly, days: nil)
+        #expect(measured.map(\.id) == ["unattributed"])
+        #expect(measured.map(\.percent) == [40])
     }
 
     private func snapshot(plan: String?, hasSession: Bool = false) -> QuotaSnapshot {

@@ -16,7 +16,13 @@ public struct DashboardSourceState<Value: Equatable & Sendable>: Equatable, Send
 private enum QuotaRefreshResult: Sendable {
     case success(TokenPlatform, QuotaSnapshot)
     case cancelled(TokenPlatform)
-    case failure(TokenPlatform, String)
+    case failure(TokenPlatform, String, discardCachedQuota: Bool)
+
+    var platform: TokenPlatform {
+        switch self {
+        case let .success(platform, _), let .failure(platform, _, _), let .cancelled(platform): platform
+        }
+    }
 }
 
 @MainActor
@@ -79,6 +85,7 @@ public final class DashboardModel {
     @ObservationIgnored private var activityRefreshGeneration = 0
     @ObservationIgnored private var activityRefreshNeedsFollowUp = false
     @ObservationIgnored private var lastQuotaRefreshAttemptAt: [TokenPlatform: Date] = [:]
+    @ObservationIgnored private var quotaAccountGeneration: [TokenPlatform: Int] = [:]
     @ObservationIgnored private var quotaRefreshEnabledPlatforms: Set<TokenPlatform>
     @ObservationIgnored private var quotaResetDetector = QuotaResetDetector()
     @ObservationIgnored private var isStarted = false
@@ -162,6 +169,7 @@ public final class DashboardModel {
         if let cachedQuotas = try? await self.quotaCache?.loadQuotas() {
             for (platform, snapshot) in cachedQuotas
                 where self.quotaServices[platform] != nil
+                    && self.quotaAccountGeneration[platform] == nil
                     && self.quotaState(for: platform).value == nil
             {
                 seededWeeklyQuotaUsage = self.recordWeeklyQuotaUsage(snapshot, for: platform)
@@ -298,6 +306,15 @@ public final class DashboardModel {
         await self.refreshQuotas(for: [platform], force: true)
     }
 
+    /// Account changes invalidate both the saved balance and any unfinished query for that account.
+    public func clearQuota(for platform: TokenPlatform) async {
+        self.quotaAccountGeneration[platform, default: 0] += 1
+        self.lastQuotaRefreshAttemptAt.removeValue(forKey: platform)
+        self.quotaResetDetector.reset(for: platform)
+        self.setQuotaState(DashboardSourceState(), for: platform)
+        try? await self.quotaCache?.saveQuotas(self.quotaSnapshots())
+    }
+
     private func refreshQuotas(for platforms: Set<TokenPlatform>, force: Bool) async {
         let pending = self.quotaServices.filter { platform, _ in
             platforms.contains(platform)
@@ -308,6 +325,7 @@ public final class DashboardModel {
         guard !pending.isEmpty else { return }
         let attemptedAt = self.now()
         let previous = self.quotas
+        let accountGeneration = self.quotaAccountGeneration
         for platform in pending.keys {
             self.lastQuotaRefreshAttemptAt[platform] = attemptedAt
             let state = self.quotaState(for: platform)
@@ -329,12 +347,17 @@ public final class DashboardModel {
                         return .success(platform, snapshot)
                     } catch is CancellationError {
                         return .cancelled(platform)
+                    } catch WorkBuddyQuotaServiceError.authorizationRequired {
+                        return .failure(platform, WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription,
+                                        discardCachedQuota: true)
                     } catch {
-                        return .failure(platform, error.localizedDescription)
+                        return .failure(platform, error.localizedDescription, discardCachedQuota: false)
                     }
                 }
             }
             for await result in group {
+                guard accountGeneration[result.platform] == self.quotaAccountGeneration[result.platform]
+                else { continue }
                 switch result {
                 case let .success(platform, snapshot):
                     self.acceptQuotaSnapshot(
@@ -348,10 +371,11 @@ public final class DashboardModel {
                     }
                     let state = previous[platform] ?? DashboardSourceState()
                     self.setQuotaState(state, for: platform)
-                case let .failure(platform, message):
+                case let .failure(platform, message, discardCachedQuota):
+                    if discardCachedQuota, previous[platform]?.value != nil { savedSnapshot = true }
                     self.setQuotaState(
                         DashboardSourceState(
-                            value: previous[platform]?.value,
+                            value: discardCachedQuota ? nil : previous[platform]?.value,
                             errorMessage: message),
                         for: platform)
                 }
@@ -426,6 +450,9 @@ public final class DashboardModel {
             calendar: self.calendar)
         _ = self.recordWeeklyQuotaUsage(snapshot, for: platform)
         self.setQuotaState(DashboardSourceState(value: snapshot), for: platform)
+        if platform == .antigravity, previous?.origin != snapshot.origin {
+            self.quotaResetDetector.reset(for: platform)
+        }
         let events = self.quotaResetDetector.observe(snapshot, for: platform)
         for event in events {
             self.quotaResetHandler?(event)
@@ -467,6 +494,7 @@ public final class DashboardModel {
         now: Date,
         calendar: Calendar) -> QuotaSnapshot
     {
+        if snapshot.origin == .antigravityCLI || previous?.origin == .antigravityCLI { return snapshot }
         let previousSnapshotUpdatedAt = previous?.updatedAt ?? .distantPast
         func merge(
             _ window: QuotaWindowSnapshot?,
@@ -548,7 +576,8 @@ public final class DashboardModel {
             resetCredits: snapshot.resetCredits,
             updatedAt: snapshot.updatedAt,
             origin: snapshot.origin,
-            planType: snapshot.planType)
+            planType: snapshot.planType,
+            accountCredits: snapshot.accountCredits)
     }
 
     /// Keeps a percentage sampled in the same quota window when a newer provider

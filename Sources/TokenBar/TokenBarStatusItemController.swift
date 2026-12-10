@@ -55,6 +55,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private let showSettingsAction: () -> Void
     private let statusItem: NSStatusItem
     private let rootMenu = TokenBarMenu()
+    private let quotaPresentation = QuotaMenuPresentation()
     private var statusLabelLayout: StatusLabelLayout?
     private var statusBarContents: [StatusBarPlatformContent] = []
     private var statusSpeedExpiryTask: Task<Void, Never>?
@@ -148,6 +149,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.model.updateQuotaRefreshEnabled(
             settings.showsAntigravity,
             for: .antigravity)
+        self.model.updateQuotaRefreshEnabled(settings.showsWorkBuddy, for: .workbuddy)
         self.rebuildRootMenu()
         self.observeModel()
         self.observeScope()
@@ -232,6 +234,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     func menuWillOpen(_ menu: NSMenu) {
         if menu === self.rootMenu {
             self.isRootMenuOpen = true
+            self.quotaPresentation.openedAt = Date()
             self.statusSpeedCarousel.menuIsOpen = true
             self.installShortcutMonitor()
             self.unreadTasks.refresh()
@@ -258,6 +261,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.highlightedRows.removeValue(forKey: menuID)?.setMenuHighlighted(false)
         if menu === self.rootMenu {
             self.isRootMenuOpen = false
+            self.quotaPresentation.openedAt = nil
             self.statusSpeedCarousel.menuIsOpen = false
             self.removeShortcutMonitor()
         }
@@ -305,7 +309,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             showsClaude: self.settings.showsClaude,
             showsGrok: self.settings.showsGrok,
             showsAntigravity: self.settings.showsAntigravity,
-            showsZCode: self.settings.showsZCode)
+            showsZCode: self.settings.showsZCode,
+            showsWorkBuddy: self.settings.showsWorkBuddy)
     }
 
     private static func isSpeedMetric(_ metric: TokenBarStatusMetric) -> Bool {
@@ -320,7 +325,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let contents = self.visibleScopes.map { scope in
             let platform = scope.platform
             let snapshot = self.model.activitySnapshot
-            let quota = self.model.quotaState(for: platform).value
+            let quotaState = self.model.quotaState(for: platform)
+            let quota = quotaState.value
             let activity = StatusBarSpeedActivity(snapshot: snapshot, platform: platform, now: now)
             let top = StatusBarMetricPresentation(
                 metric: self.settings.statusBarTopMetric, snapshot: snapshot, quota: quota, platform: platform, speedActivity: activity)
@@ -343,26 +349,32 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             let unread = self.unreadTasks.count(for: platform)
             var details = [rotatesTop && selectedSample != nil ? nil : top.detailText,
                            rotatesBottom && selectedSample != nil ? nil : bottom.detailText].compactMap { $0 }
-            if hasCarousel, platform == .zcode { details.append(SpeedSummaryPresentation.helpText(for: platform)) }
+            if platform == .workbuddy,
+               [self.settings.statusBarTopMetric, self.settings.statusBarBottomMetric]
+                   .contains(where: { $0 == .weeklyRemaining || $0 == .sessionRemaining }),
+               let error = quotaState.errorMessage {
+                details.append("积分刷新失败 · \(error)")
+            }
+            if hasCarousel { details.append(SpeedSummaryPresentation.helpText(for: platform)) }
             if hasCarousel, self.statusSpeedCarousel.samples(for: platform).count > 1 {
                 details.append("数字停留3秒后平滑切换，滑动约1.5秒；悬停暂停，左右滚动可手动切换")
             }
             for sample in modelSpeeds.latestModelSamples {
                 let time = Date(timeIntervalSince1970: Double(sample.endedAtMs) / 1_000)
                     .formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().second())
-                details.append("\(sample.model)：\(SpeedSummaryPresentation.rateValueText(sample.tokensPerSecond)) tok/s · \(time)")
+                details.append("主智能体 · \(sample.model)：\(SpeedSummaryPresentation.rateValueText(sample.tokensPerSecond)) tok/s · \(time)")
             }
             if let points {
-                details.append("速率曲线：最近最多30轮·逐轮采样，当前 \(points.count) 个有效样本（tok/s）")
+                details.append("主智能体速率曲线：最近最多30个记录样本，当前 \(points.count) 个有效样本（tok/s）")
                 details.append(points.isEmpty
                     ? "等待速度样本"
-                    : "按轮次顺序等距连接；统计输出与推理 token，按模型请求计时")
+                    : "按样本顺序等距连接；统计输出与推理 Token，同轮同智能体调用可能已合并")
                 if let chartScale, !chartScale.overflowIndices.isEmpty {
                     let peak = points.map(\.tokensPerSecond).max() ?? 0
                     details.append("↑ \(chartScale.overflowIndices.count) 个样本超出常规显示范围，原始峰值 \(SpeedSummaryPresentation.rateValueText(peak)) tok/s")
                 }
             }
-            if platform == .zcode, points != nil,
+            if (platform == .zcode || platform == .workbuddy), points != nil,
                !Self.isSpeedMetric(self.settings.statusBarTopMetric),
                !Self.isSpeedMetric(self.settings.statusBarBottomMetric) {
                 details.append(SpeedSummaryPresentation.helpText(for: platform))
@@ -373,6 +385,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             case .grok: "Grok Build"
             case .antigravity: "Antigravity"
             case .zcode: "ZCode"
+            case .workbuddy: "WorkBuddy"
             }
             self.statusCarouselContexts[platform] = StatusCarouselContext(activity: activity, details: details,
                 name: name, unread: unread)
@@ -589,6 +602,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             _ = self.settings.showsGrok
             _ = self.settings.showsAntigravity
             _ = self.settings.showsZCode
+            _ = self.settings.showsWorkBuddy
             _ = self.settings.usesWeekdayWeeklyPacing
             _ = self.settings.showsFullRequestContentOnHover
             _ = self.settings.monitorsCodexMemory
@@ -665,6 +679,12 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                         await self?.model.refreshQuota(for: .antigravity)
                     }
                 }
+                if self.model.updateQuotaRefreshEnabled(self.settings.showsWorkBuddy, for: .workbuddy),
+                   self.settings.showsWorkBuddy {
+                    Task { @MainActor [weak self] in
+                        await self?.model.refreshQuota(for: .workbuddy)
+                    }
+                }
                 if !self.visibleScopes.contains(self.model.scope) {
                     self.model.scope = .codex
                 }
@@ -700,10 +720,11 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 quota: quota,
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
-                providesQuota: self.model.providesQuota(for: scope.platform)))
+                providesQuota: self.model.providesQuota(for: scope.platform),
+                platform: scope.platform))
         }
         self.summaryItems[.quota]?.isHidden = !self.model.providesQuota(for: scope.platform)
-        self.summaryItems[.weeklyReset]?.isHidden = !self.model.providesQuota(for: scope.platform)
+        self.summaryItems[.weeklyReset]?.isHidden = !self.model.providesQuota(for: scope.platform) || scope == .workbuddy
         self.updateResetCreditsItem(for: scope)
     }
 
@@ -755,13 +776,15 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             showsClaude: self.settings.showsClaude,
             showsGrok: self.settings.showsGrok,
             showsAntigravity: self.settings.showsAntigravity,
-            showsZCode: self.settings.showsZCode)
+            showsZCode: self.settings.showsZCode,
+            showsWorkBuddy: self.settings.showsWorkBuddy)
         let header = DashboardHeaderView(
             model: self.model,
             showsClaude: self.settings.showsClaude,
             showsGrok: self.settings.showsGrok,
             showsAntigravity: self.settings.showsAntigravity,
             showsZCode: self.settings.showsZCode,
+            showsWorkBuddy: self.settings.showsWorkBuddy,
             accentColor: accentColor,
             onSelectScope: { [weak self] scope in
                 self?.selectScope(scope)
@@ -829,14 +852,17 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 quota: self.model.quotaState(for: self.model.scope.platform).value,
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
-                providesQuota: self.model.providesQuota(for: self.model.scope.platform))
+                providesQuota: self.model.providesQuota(for: self.model.scope.platform),
+                platform: self.model.scope.platform)
             let content = DashboardSectionContentView(
                 section: section,
                 model: self.model,
                 usesWeekdayWeeklyPacing: self.settings.usesWeekdayWeeklyPacing,
                 accentColor: accentColor,
                 showsResetCredits: false,
-                showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota)
+                showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
+                onConnectWorkBuddy: section == .quota ? { [weak self] in self?.connectWorkBuddy() } : nil,
+                quotaSettings: self.settings, quotaPresentation: self.quotaPresentation)
                 .frame(width: Self.menuWidth, alignment: .top)
             let host = FixedMenuHostingView(
                 rootView: AnyView(content),
@@ -1261,6 +1287,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let detail = session.tokens.total.compactCount
         let time = Date(timeIntervalSince1970: Double(session.endedAtMs) / 1000).menuClockText
         let isRemote = session.isSynchronizedRemote
+        let platform = session.platformID
+        let openHelp = platform == .zcode || platform == .workbuddy
+            ? "点击打开 \(platform.displayName) 应用" : "点击在 \(platform.displayName) 中打开"
         item.representedObject = session
         item.action = isRemote ? nil : #selector(self.openSession(_:))
 
@@ -1275,9 +1304,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             rate: nil)
         row.toolTip = isRemote
             ? "\(title)\n\(session.menuDetail)\n结束于 \(time)\n同步会话（仅查看）· 悬停查看轮次"
-            : "\(title)\n\(session.menuDetail)\n结束于 \(time)\n"
-                + (session.platformID == .zcode ? "点击打开 ZCode 应用" : "点击在 \(session.platformID.displayName) 中打开")
-                + " · 悬停查看轮次"
+            : "\(title)\n\(session.menuDetail)\n结束于 \(time)\n\(openHelp) · 悬停查看轮次"
         row.onActivate = isRemote ? nil : { [weak self, weak item] in
             guard let self else { return }
             item?.menu?.cancelTracking()
@@ -1930,6 +1957,13 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.showSettingsAction()
     }
 
+    private func connectWorkBuddy() {
+        self.rootMenu.cancelTracking()
+        Task { @MainActor in
+            WorkBuddyAccountConnection.shared.showLogin()
+        }
+    }
+
     @objc private func refreshNow() {
         Task { @MainActor [weak self] in
             await self?.refreshAllIncludingSelectedSessions()
@@ -2578,6 +2612,7 @@ enum PlatformStatusIcon {
     private static func symbolName(for platform: TokenPlatform) -> String? {
         switch platform {
         case .grok: "xmark"
+        case .workbuddy: "briefcase.fill"
         default: nil
         }
     }

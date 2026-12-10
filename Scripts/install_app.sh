@@ -14,7 +14,10 @@ codesign --verify --deep --strict "$SOURCE"
 mkdir -p "$ROOT/.build/install"
 if [[ -d "$DESTINATION" ]]; then
   [[ "$(plutil -extract CFBundleIdentifier raw -o - "$DESTINATION/Contents/Info.plist")" == "com.wuruoye.TokenBar" ]]
-  ditto -c -k --sequesterRsrc --keepParent "$DESTINATION" "$ROOT/.build/install/TokenBar-previous.zip"
+  rollback="$ROOT/.build/install/TokenBar-previous.zip"
+  if [[ ! -f "$rollback" ]] || ! diff -qr "$SOURCE/Contents" "$DESTINATION/Contents" >/dev/null; then
+    ditto -c -k --sequesterRsrc --keepParent "$DESTINATION" "$rollback"
+  fi
 fi
 
 STAGING="$(mktemp -d "$ROOT/.build/install/.staging.XXXXXX")"
@@ -31,17 +34,23 @@ cleanup() {
 trap cleanup EXIT
 ditto "$SOURCE/Contents" "$STAGING/Contents"
 
-PIDS="$(pgrep -f '^/Applications/TokenBar.app/Contents/MacOS/TokenBar$' || true)"
+installed_pids() {
+  # macOS comm contains the executable path even when the app was launched with arguments.
+  ps -axo uid=,pid=,comm= | awk -v uid="$UID" -v app="$DESTINATION/Contents/MacOS/TokenBar" \
+    '$1 == uid && $3 == app {print $2}'
+}
+
+PIDS="$(installed_pids)"
 for pid in $PIDS; do
-  kill -TERM "$pid"
+  kill -TERM "$pid" || ! kill -0 "$pid" 2>/dev/null
 done
 for ((attempt = 0; attempt < 50; attempt++)); do
-  if ! pgrep -f '^/Applications/TokenBar.app/Contents/MacOS/TokenBar$' >/dev/null; then
-    break
-  fi
+  PIDS="$(installed_pids)"
+  [[ -n "$PIDS" ]] || break
   sleep 0.1
 done
-if pgrep -f '^/Applications/TokenBar.app/Contents/MacOS/TokenBar$' >/dev/null; then
+PIDS="$(installed_pids)"
+if [[ -n "$PIDS" ]]; then
   echo "TokenBar is still shutting down; installation remains staged at $SOURCE" >&2
   exit 1
 fi

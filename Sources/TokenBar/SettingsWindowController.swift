@@ -8,6 +8,7 @@ final class SettingsWindowController: NSWindowController {
 
     init(
         settings: TokenBarSettings = .shared,
+        softwareUpdates: SoftwareUpdateController? = nil,
         loginItem: LoginItemController = .shared,
         memoryTelemetry: MemoryTelemetryController? = nil,
         activitySync: ActivitySyncController? = nil,
@@ -21,6 +22,7 @@ final class SettingsWindowController: NSWindowController {
         let hostingController = NSHostingController(
             rootView: TokenBarSettingsView(
                 settings: settings,
+                softwareUpdates: softwareUpdates,
                 loginItem: loginItem,
                 memoryTelemetry: memoryTelemetry,
                 activitySync: activitySync,

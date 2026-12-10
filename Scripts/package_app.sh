@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RELEASE_TAG="$(bash "$ROOT/Scripts/resolve_release_tag.sh")"
+RELEASE_VERSION="${RELEASE_TAG#v}"
 CONFIGURATION="${CONFIGURATION:-release}"
 APP_NAME="TokenBar"
 APP_PATH="${TOKENBAR_APP_PATH:-$ROOT/$APP_NAME.app}"
@@ -100,6 +102,8 @@ mkdir -p \
   "$STAGING_PATH/Contents/Resources"
 
 cp "$ROOT/Resources/Info.plist" "$STAGING_PATH/Contents/Info.plist"
+plutil -replace TokenBarReleaseTag -string "$RELEASE_TAG" "$STAGING_PATH/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "${RELEASE_VERSION%%[-+]*}" "$STAGING_PATH/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$STAGING_PATH/Contents/Resources/AppIcon.icns"
 RESOURCE_BUNDLE_PATH="$SWIFT_BIN_DIR/TokenBar_TokenBar.bundle"
 if [[ ! -d "$RESOURCE_BUNDLE_PATH" ]]; then

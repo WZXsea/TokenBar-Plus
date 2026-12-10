@@ -3,7 +3,7 @@ import TokenBarCore
 
 /// The curve interpolates recorded values; each model has an independent path.
 struct SpeedTrendChartView: View {
-    static let preferredHeight: CGFloat = 68
+    static let preferredHeight: CGFloat = 72
     let points: [SpeedTrendPoint]
     let accentColor: Color
     @State private var hoveredIndex: Int?
@@ -16,7 +16,7 @@ struct SpeedTrendChartView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let rect = CGRect(x: 31, y: 4, width: max(1, geometry.size.width - 35), height: 46)
+            let rect = CGRect(x: 31, y: 8, width: max(1, geometry.size.width - 35), height: 44)
             let scale = SpeedChartScale(points: self.points)
             let maximum = scale.maximum
             let locations = self.locations(in: rect, maximum: maximum)
@@ -58,7 +58,7 @@ struct SpeedTrendChartView: View {
             .overlay(alignment: .topTrailing) {
                 if let index = self.hoveredIndex, self.points.indices.contains(index) {
                     let point = self.points[index]
-                    Text("\(scale.overflowIndices.contains(index) ? "↑ " : "")\(point.model.isEmpty ? "" : point.model + " · ")\(Self.rateText(point.tokensPerSecond)) tok/s · \(Self.sampleTimeText(point))")
+                    Text("\(scale.overflowIndices.contains(index) ? "↑ " : "")\(point.isSubagent ? "子" : "主") · \(point.model.isEmpty ? "" : point.model + " · ")\(Self.rateText(point.tokensPerSecond)) tok/s · \(Self.sampleTimeText(point))")
                         .font(.system(size: 9)).monospacedDigit().foregroundStyle(.primary)
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .padding(.horizontal, 4).padding(.vertical, 2)
@@ -131,6 +131,7 @@ struct SpeedTrendChartView: View {
             }
             .font(.system(size: 8)).foregroundStyle(.secondary)
             .frame(width: rect.width)
+            .fixedSize(horizontal: false, vertical: true)
             .position(x: rect.midX, y: rect.maxY + 10)
         }
     }

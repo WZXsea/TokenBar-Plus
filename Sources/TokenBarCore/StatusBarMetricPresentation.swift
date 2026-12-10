@@ -13,13 +13,21 @@ public struct StatusBarMetricPresentation: Equatable, Sendable {
         platform: TokenPlatform,
         speedActivity: StatusBarSpeedActivity? = nil)
     {
+        if platform == .workbuddy, metric == .weeklyRemaining || metric == .sessionRemaining {
+            let balance = quota?.accountCredits?.remaining
+            self.compactText = balance.map { $0.formatted(.number.precision(.fractionLength(0...2))) } ?? "—"
+            self.detailText = balance.map { "剩余积分 \($0.formatted(.number.precision(.fractionLength(0...2))))" }
+                ?? "剩余积分待获取"
+            return
+        }
         let metricName: String
-        if platform == .zcode, metric == .latestSpeed || metric == .todayAverageSpeed {
-            metricName = metric == .latestSpeed ? "最近响应速率" : "今日平均响应速率"
+        if metric == .latestSpeed || metric == .todayAverageSpeed {
+            let unitName = platform == .zcode ? "响应速率" : "生成速率"
+            metricName = metric == .latestSpeed ? "主智能体最近\(unitName)" : "今日全体平均\(unitName)"
         } else {
             metricName = metric.displayName
         }
-        let speedMethod = platform == .zcode && (metric == .latestSpeed || metric == .todayAverageSpeed)
+        let speedMethod = (metric == .latestSpeed || metric == .todayAverageSpeed)
             ? "；" + SpeedSummaryPresentation.helpText(for: platform) : ""
         if metric == .none {
             self.compactText = nil

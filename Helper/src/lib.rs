@@ -19,6 +19,7 @@ pub mod memory;
 pub mod pricing;
 pub mod openrouter;
 pub mod usage;
+pub mod workbuddy;
 pub mod zcode;
 mod parse_cache;
 
@@ -326,6 +327,7 @@ struct RequestRow {
     request_start_timestamp: Option<i64>,
     request_end_timestamp: i64,
     is_turn_start: bool,
+    source_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -853,7 +855,7 @@ pub fn build_snapshot_with_platform_resets(
         .iter()
         .map(|message| message.client.clone())
         .collect::<BTreeSet<_>>();
-    let known_platforms = ["codex", "claude", "grok", "antigravity", "zcode"];
+    let known_platforms = ["codex", "claude", "grok", "antigravity", "zcode", workbuddy::PLATFORM];
     let mut platforms = known_platforms
         .iter()
         .map(|platform| (*platform).to_string())
@@ -1194,6 +1196,7 @@ fn request_row(message: UnifiedMessage) -> Option<RequestRow> {
         request_start_timestamp,
         request_end_timestamp: message.timestamp,
         is_turn_start: message.is_turn_start,
+        source_turn_id: message.source_turn_id,
     })
 }
 
@@ -1236,6 +1239,7 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
 
     let mut turns = Vec::with_capacity(rows.len());
     let mut active_request: HashMap<RequestKey, (usize, usize)> = HashMap::new();
+    let mut explicit_turns = HashMap::new();
     let mut current_group: Option<(String, String)> = None;
     let mut current_root_turn = None;
     let mut turn_occurrences: HashMap<String, usize> = HashMap::new();
@@ -1246,6 +1250,23 @@ fn aggregate_requests(mut rows: Vec<RequestRow>) -> Vec<TurnRow> {
             current_group = Some(group);
             current_root_turn = None;
             active_request.clear();
+            explicit_turns.clear();
+        }
+
+        // WorkBuddy supplies a turn ID and measured timings for each distinct
+        // API call. Keep every call as its own speed sample within that turn.
+        if row.source == workbuddy::PLATFORM {
+            if let Some(id) = row.source_turn_id.as_ref() {
+                let turn_index = *explicit_turns.entry(id.clone()).or_insert_with(|| {
+                    push_turn(&mut turns, &mut turn_occurrences, row.clone())
+                });
+                let turn = &mut turns[turn_index];
+                if turn.anchor.is_subagent && !row.is_subagent {
+                    turn.anchor = row.clone();
+                }
+                turn.contributions.push(row);
+                continue;
+            }
         }
 
         let key = row.key();

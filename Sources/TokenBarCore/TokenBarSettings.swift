@@ -103,6 +103,48 @@ public enum TokenBarStatisticsTimeZone: String, CaseIterable, Codable, Identifia
     }
 }
 
+public enum QuotaGaugePointer: String, CaseIterable, Codable, Identifiable, Sendable {
+    case swallow
+    case nib
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .swallow: "折纸燕"
+        case .nib: "双色钢笔尖"
+        }
+    }
+}
+
+public enum QuotaGaugeMount: String, CaseIterable, Codable, Identifiable, Sendable {
+    case orbit
+    case center
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .orbit: "外轨贴标"
+        case .center: "圆心指针"
+        }
+    }
+}
+
+public enum QuotaGaugeOutline: String, CaseIterable, Codable, Identifiable, Sendable {
+    case bold
+    case fine
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .bold: "粗描边"
+        case .fine: "细线稿"
+        }
+    }
+}
+
 public enum TokenBarDashboardSection: String, CaseIterable, Codable, Identifiable, Sendable {
     case speed
     case quota
@@ -165,7 +207,16 @@ public final class TokenBarSettings {
     public static let defaultShowsGrok = true
     public static let defaultShowsAntigravity = true
     public static let defaultShowsZCode = true
+    public static var defaultShowsWorkBuddy: Bool {
+        let files = FileManager.default
+        let config = ProcessInfo.processInfo.environment["WORKBUDDY_CONFIG_DIR"]
+            ?? files.homeDirectoryForCurrentUser.appendingPathComponent(".workbuddy").path
+        return files.fileExists(atPath: config) || files.fileExists(atPath: "/Applications/WorkBuddy.app")
+    }
     public static let defaultUsesWeekdayWeeklyPacing = false
+    public static let defaultQuotaGaugePointer = QuotaGaugePointer.swallow
+    public static let defaultQuotaGaugeMount = QuotaGaugeMount.orbit
+    public static let defaultQuotaGaugeOutline = QuotaGaugeOutline.bold
     public static let defaultShowsFullRequestContentOnHover = true
     public static let defaultMonitorsCodexMemory = true
     public static let defaultResetCelebration = TokenBarResetCelebration.off
@@ -243,12 +294,28 @@ public final class TokenBarSettings {
         didSet { self.defaults.set(self.showsZCode, forKey: self.keys.showsZCode) }
     }
 
+    public var showsWorkBuddy: Bool {
+        didSet { self.defaults.set(self.showsWorkBuddy, forKey: self.keys.showsWorkBuddy) }
+    }
+
     public var usesWeekdayWeeklyPacing: Bool {
         didSet {
             self.defaults.set(
                 self.usesWeekdayWeeklyPacing,
                 forKey: self.keys.usesWeekdayWeeklyPacing)
         }
+    }
+
+    public var quotaGaugePointer: QuotaGaugePointer {
+        didSet { self.defaults.set(self.quotaGaugePointer.rawValue, forKey: self.keys.quotaGaugePointer) }
+    }
+
+    public var quotaGaugeMount: QuotaGaugeMount {
+        didSet { self.defaults.set(self.quotaGaugeMount.rawValue, forKey: self.keys.quotaGaugeMount) }
+    }
+
+    public var quotaGaugeOutline: QuotaGaugeOutline {
+        didSet { self.defaults.set(self.quotaGaugeOutline.rawValue, forKey: self.keys.quotaGaugeOutline) }
     }
 
     public var showsFullRequestContentOnHover: Bool {
@@ -349,9 +416,17 @@ public final class TokenBarSettings {
             ?? Self.defaultShowsAntigravity
         self.showsZCode = defaults.object(forKey: self.keys.showsZCode) as? Bool
             ?? Self.defaultShowsZCode
+        self.showsWorkBuddy = defaults.object(forKey: self.keys.showsWorkBuddy) as? Bool
+            ?? Self.defaultShowsWorkBuddy
         self.usesWeekdayWeeklyPacing = defaults.object(
             forKey: self.keys.usesWeekdayWeeklyPacing) as? Bool
             ?? Self.defaultUsesWeekdayWeeklyPacing
+        self.quotaGaugePointer = defaults.string(forKey: self.keys.quotaGaugePointer)
+            .flatMap(QuotaGaugePointer.init(rawValue:)) ?? Self.defaultQuotaGaugePointer
+        self.quotaGaugeMount = defaults.string(forKey: self.keys.quotaGaugeMount)
+            .flatMap(QuotaGaugeMount.init(rawValue:)) ?? Self.defaultQuotaGaugeMount
+        self.quotaGaugeOutline = defaults.string(forKey: self.keys.quotaGaugeOutline)
+            .flatMap(QuotaGaugeOutline.init(rawValue:)) ?? Self.defaultQuotaGaugeOutline
         self.showsFullRequestContentOnHover = defaults.object(
             forKey: self.keys.showsFullRequestContentOnHover) as? Bool
             ?? Self.defaultShowsFullRequestContentOnHover
@@ -430,7 +505,11 @@ public final class TokenBarSettings {
         self.showsGrok = Self.defaultShowsGrok
         self.showsAntigravity = Self.defaultShowsAntigravity
         self.showsZCode = Self.defaultShowsZCode
+        self.showsWorkBuddy = Self.defaultShowsWorkBuddy
         self.usesWeekdayWeeklyPacing = Self.defaultUsesWeekdayWeeklyPacing
+        self.quotaGaugePointer = Self.defaultQuotaGaugePointer
+        self.quotaGaugeMount = Self.defaultQuotaGaugeMount
+        self.quotaGaugeOutline = Self.defaultQuotaGaugeOutline
         self.showsFullRequestContentOnHover = Self.defaultShowsFullRequestContentOnHover
         self.monitorsCodexMemory = Self.defaultMonitorsCodexMemory
         self.resetCelebration = Self.defaultResetCelebration
@@ -459,7 +538,11 @@ public final class TokenBarSettings {
         let showsGrok: String
         let showsAntigravity: String
         let showsZCode: String
+        let showsWorkBuddy: String
         let usesWeekdayWeeklyPacing: String
+        let quotaGaugePointer: String
+        let quotaGaugeMount: String
+        let quotaGaugeOutline: String
         let showsFullRequestContentOnHover: String
         let monitorsCodexMemory: String
         let resetCelebration: String
@@ -482,7 +565,11 @@ public final class TokenBarSettings {
             self.showsGrok = "\(prefix).showsGrok"
             self.showsAntigravity = "\(prefix).showsAntigravity"
             self.showsZCode = "\(prefix).showsZCode"
+            self.showsWorkBuddy = "\(prefix).showsWorkBuddy"
             self.usesWeekdayWeeklyPacing = "\(prefix).usesWeekdayWeeklyPacing"
+            self.quotaGaugePointer = "\(prefix).quotaGaugePointer"
+            self.quotaGaugeMount = "\(prefix).quotaGaugeMount"
+            self.quotaGaugeOutline = "\(prefix).quotaGaugeOutline"
             self.showsFullRequestContentOnHover = "\(prefix).showsFullRequestContentOnHover"
             self.monitorsCodexMemory = "\(prefix).monitorsCodexMemory"
             self.resetCelebration = "\(prefix).resetCelebration"

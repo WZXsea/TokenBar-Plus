@@ -91,6 +91,150 @@ struct EssentialQuotaTests {
         #expect(restored == snapshot)
     }
 
+    @Test("reads Antigravity quota and adds the account tier when available", arguments: [true, false])
+    func antigravityQuotaAuthentication(tokenInProcess: Bool) async throws {
+        let currentToken = UUID().uuidString.lowercased()
+        let legacyToken = UUID().uuidString.lowercased()
+        let service = AntigravityQuotaService(
+            loadMainLog: { Data("Starting Antigravity --csrf_token \(legacyToken) --standalone".utf8) },
+            loadServerLog: {
+                Data("""
+                Language server listening on random port at 53058 for HTTPS (gRPC)
+                Language server listening on random port at 53059 for HTTP
+                """.utf8)
+            },
+            loadServerArguments: { port in
+                #expect(port == 53059)
+                return Data((tokenInProcess ? "language_server --csrf_token=\(currentToken)" : "language_server").utf8)
+            },
+            send: { request in
+                let url = try #require(request.url)
+                #expect(url.host == "127.0.0.1")
+                #expect(url.port == 53059)
+                #expect(request.value(forHTTPHeaderField: "x-codeium-csrf-token") ==
+                        (tokenInProcess ? currentToken : legacyToken))
+                if url.lastPathComponent == "GetUserStatus" {
+                    let status = try #require(HTTPURLResponse(
+                        url: url, statusCode: tokenInProcess ? 200 : 404, httpVersion: nil, headerFields: nil))
+                    let body = Data("""
+                    {"userStatus":{"userTier":{"id":"g1-pro-tier","name":"Google AI Pro"},
+                    "planStatus":{"planInfo":{"planName":"Pro"}}}}
+                    """.utf8)
+                    return (body, status)
+                }
+                #expect(url.lastPathComponent == "RetrieveUserQuotaSummary")
+                let body = Data("""
+                {"response":{"groups":[{"buckets":[
+                    {"window":"5h","remainingFraction":0.75},
+                    {"window":"weekly","remainingFraction":0.50}
+                ]}]}}
+                """.utf8)
+                let response = try #require(HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (body, response)
+            })
+
+        let snapshot = try await service.fetchQuota()
+        #expect(snapshot.session?.remainingPercent == 75)
+        #expect(snapshot.weekly?.remainingPercent == 50)
+        #expect(snapshot.planType == (tokenInProcess ? "Google AI Pro" : nil))
+    }
+
+    @Test("reads desktop Hub quota after skipping a stale registration")
+    func antigravityDesktopHubQuota() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let liveFile = directory.appendingPathComponent("hub_live.json")
+        let staleFile = directory.appendingPathComponent("hub_stale.json")
+        try Data(#"{"pid":42,"httpPort":53059,"csrfToken":"live-token"}"#.utf8).write(to: liveFile)
+        try Data(#"{"pid":41,"httpPort":53059,"csrfToken":"stale-token"}"#.utf8).write(to: staleFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: liveFile.path)
+
+        let service = AntigravityQuotaService(
+            loadMainLog: { throw AntigravityQuotaServiceError.logUnavailable },
+            loadServerLog: { throw AntigravityQuotaServiceError.logUnavailable },
+            loadServerArguments: { _ in throw AntigravityQuotaServiceError.serverUnavailable },
+            send: { request in
+                let url = try #require(request.url)
+                #expect(url.host == "127.0.0.1")
+                #expect(url.port == 53059)
+                #expect(request.value(forHTTPHeaderField: "x-codeium-csrf-token") == "live-token")
+                let response = try #require(HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                if url.lastPathComponent == "GetUserStatus" {
+                    return (Data(#"{"userStatus":{"userTier":{"name":"Google AI Pro"}}}"#.utf8), response)
+                }
+                #expect(url.lastPathComponent == "RetrieveUserQuotaSummary")
+                let quota = Data("""
+                {"response":{"groups":[{"buckets":[
+                    {"window":"5h","remainingFraction":0.75,"resetTime":"2026-11-26T11:22:00Z"},
+                    {"window":"weekly","remainingFraction":0.50,"resetTime":"2026-12-01T02:46:00Z"}
+                ]}]}}
+                """.utf8)
+                return (quota, response)
+            },
+            loadDesktopHubs: {
+                let hubs = AntigravityQuotaService.desktopHubs(in: directory)
+                #expect(hubs.map(\.pid) == [41, 42])
+                return hubs
+            },
+            validateDesktopHub: { hub in
+                guard hub.pid == 42 else { throw AntigravityQuotaServiceError.serverUnavailable }
+            })
+
+        let snapshot = try await service.fetchQuota()
+        #expect(snapshot.origin == .liveProvider)
+        #expect(snapshot.planType == "Google AI Pro")
+        #expect(snapshot.session?.remainingPercent == 75)
+        #expect(snapshot.weekly?.remainingPercent == 50)
+        #expect(snapshot.session?.resetsAt == ISO8601DateFormatter().date(from: "2026-11-26T11:22:00Z"))
+        #expect(snapshot.weekly?.resetsAt == ISO8601DateFormatter().date(from: "2026-12-01T02:46:00Z"))
+    }
+
+    @Test("distinguishes missing Antigravity quota authentication from an offline server")
+    func antigravityMissingQuotaAuthentication() async {
+        let service = AntigravityQuotaService(
+            loadMainLog: { Data("Antigravity started".utf8) },
+            loadServerLog: { Data("Language server listening on random port at 53059 for HTTP".utf8) },
+            loadServerArguments: { _ in Data("language_server --standalone".utf8) },
+            send: { _ in
+                Issue.record("A quota request needs local authentication")
+                throw AntigravityQuotaServiceError.invalidResponse
+            })
+
+        do {
+            _ = try await service.fetchQuota()
+            Issue.record("Expected an authentication error")
+        } catch {
+            #expect(error.localizedDescription == "Antigravity 正在运行，但额度查询缺少本地校验信息。")
+        }
+    }
+
+    @Test("Antigravity can use a fresh CLI sample when desktop quota is unavailable")
+    func antigravityFallsBackToCLIQuota() async throws {
+        let sampleTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let service = AntigravityQuotaService(
+            loadMainLog: { throw AntigravityQuotaServiceError.logUnavailable },
+            loadServerLog: { throw AntigravityQuotaServiceError.logUnavailable },
+            loadServerArguments: { _ in Data() },
+            send: { _ in throw AntigravityQuotaServiceError.invalidResponse },
+            loadCLIQuota: {
+                Data("""
+                {"observed_at":1800000000,"plan_tier":"Pro",
+                 "quota":{"gemini-weekly":{"remaining_fraction":0.75}}}
+                """.utf8)
+            },
+            now: { sampleTime.addingTimeInterval(10) })
+
+        let snapshot = try await service.fetchQuota()
+        #expect(snapshot.origin == .antigravityCLI)
+        #expect(snapshot.updatedAt == sampleTime)
+        #expect(snapshot.weekly?.remainingPercent == 75)
+    }
 }
 
 @Suite("Weekly reset tracking")
@@ -168,6 +312,9 @@ struct EssentialQuotaDayTests {
         #expect(result.todayIsPartial)
         #expect(result.yesterdayUsedPercentagePoints == nil)
         #expect(result.earlierUsedPercentagePoints == 20)
+        #expect(result.unattributedUsedPercentagePoints == 20)
+        #expect(result.days == [WeeklyQuotaDailyUsage(
+            date: "2026-08-19", usedPercentagePoints: 3, isPartial: true)])
     }
 
     @Test("legacy duplicate baselines preserve today's observed usage")
@@ -189,6 +336,8 @@ struct EssentialQuotaDayTests {
         let result = breakdown(current, history: history, hour: 53)
         #expect(result.todayUsedPercentagePoints == 21)
         #expect(result.earlierUsedPercentagePoints == 30)
+        #expect(result.unattributedUsedPercentagePoints == 30)
+        #expect(result.days.map(\.usedPercentagePoints) == [21])
         #expect(result.todayIsPartial)
         #expect(!result.wasAdjustedForQuotaCorrection)
         // Recovery is a presentation operation; the stored evidence remains intact.
@@ -197,6 +346,118 @@ struct EssentialQuotaDayTests {
         #expect(breakdown(later, history: history.recording(later), hour: 54)
             .todayUsedPercentagePoints == 23)
     }
+
+    @Test("attributes positive observations by date and reconciles to the provider's remaining quota")
+    func positiveUsageAcrossDays() throws {
+        let current = snapshot(38, hour: 98)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: snapshot(10, hour: 6)))
+            .recording(snapshot(12, hour: 8))
+            .recording(snapshot(15, hour: 12))
+            .recording(snapshot(23, hour: 50))
+            .recording(snapshot(23, hour: 74))
+            .recording(current)
+        let result = breakdown(current, history: history, hour: 99)
+
+        #expect(result.days.map(\.date) == ["2026-08-17", "2026-08-19", "2026-08-21"])
+        #expect(result.days.map(\.usedPercentagePoints) == [5, 8, 15])
+        #expect(result.days.map(\.isPartial) == [true, false, false])
+        #expect(result.unattributedUsedPercentagePoints == 10)
+        #expect(result.todayDateKey == "2026-08-21")
+        #expect(result.todayUsedPercentagePoints == 15)
+        #expect(result.yesterdayUsedPercentagePoints == 0)
+        #expect(result.earlierUsedPercentagePoints == 23)
+        let attributed = result.days.reduce(0) { $0 + $1.usedPercentagePoints }
+        #expect(100 - attributed - result.unattributedUsedPercentagePoints == current.weekly?.remainingPercent)
+    }
+
+    @Test("excludes observations from a previous cycle even when both cycles share a date")
+    func excludesPreviousCycle() throws {
+        let newStart = start.addingTimeInterval(58 * 3_600)
+        let current = snapshot(8, hour: 2, cycleStart: newStart)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: snapshot(30, hour: 44)))
+            .recording(snapshot(45, hour: 55))
+            .recording(snapshot(3, hour: 1, cycleStart: newStart))
+            .recording(current)
+        let result = breakdown(current, history: history, hour: 61)
+
+        #expect(result.days == [WeeklyQuotaDailyUsage(
+            date: "2026-08-19", usedPercentagePoints: 5, isPartial: true)])
+        #expect(result.unattributedUsedPercentagePoints == 3)
+        #expect(result.todayUsedPercentagePoints == 5)
+        #expect(result.yesterdayUsedPercentagePoints == nil)
+    }
+
+    @Test("applies a quota correction to every observed date and to the unattributed balance")
+    func adjustsObservedDaysForCorrection() throws {
+        let corrected = snapshot(25, hour: 51)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: snapshot(20, hour: 4)))
+            .recording(snapshot(30, hour: 6))
+            .recording(snapshot(50, hour: 28))
+            .recording(corrected)
+        let result = breakdown(corrected, history: history, hour: 52)
+
+        #expect(result.days.map(\.date) == ["2026-08-17", "2026-08-18"])
+        #expect(result.days.map(\.usedPercentagePoints) == [5, 10])
+        #expect(result.unattributedUsedPercentagePoints == 10)
+        #expect(result.todayUsedPercentagePoints == 0)
+        #expect(result.yesterdayUsedPercentagePoints == 10)
+        #expect(result.wasAdjustedForQuotaCorrection)
+
+        let zero = snapshot(0, hour: 52)
+        let cleared = breakdown(zero, history: history.recording(zero), hour: 53)
+        #expect(cleared.days.isEmpty)
+        #expect(cleared.unattributedUsedPercentagePoints == 0)
+        #expect(cleared.wasAdjustedForQuotaCorrection)
+    }
+
+    @Test("uses the snapshot as the observation cutoff and leaves unobserved usage unattributed")
+    func respectsObservationCutoff() throws {
+        let current = snapshot(20, hour: 25)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: snapshot(3, hour: 0)))
+            .recording(snapshot(10, hour: 21))
+        let newerHistory = history.recording(snapshot(25, hour: 50))
+        for evidence in [history, newerHistory] {
+            let result = breakdown(current, history: evidence, hour: 49)
+            #expect(result.days == [WeeklyQuotaDailyUsage(
+                date: "2026-08-17", usedPercentagePoints: 7, isPartial: true)])
+            #expect(result.unattributedUsedPercentagePoints == 13)
+        }
+
+        for noAttribution in [
+            breakdown(current, history: nil, hour: 49),
+            breakdown(current, history: newerHistory, hour: 24),
+            breakdown(current, history: newerHistory, hour: 168),
+        ] {
+            #expect(noAttribution.days.isEmpty)
+            #expect(noAttribution.unattributedUsedPercentagePoints == 20)
+            #expect(noAttribution.todayUsedPercentagePoints == nil)
+        }
+    }
+
+    @Test("groups midnight observations and labels today using the same statistics time zone")
+    func usesStatisticsTimeZoneAcrossMidnight() throws {
+        let current = snapshot(15, hour: 16)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: snapshot(2, hour: 15)))
+            .recording(snapshot(5, hour: 15.5))
+            .recording(current)
+        let utc = breakdown(current, history: history, hour: 17)
+        let east = WeeklyQuotaDayBreakdown(
+            snapshot: current, history: history, at: start.addingTimeInterval(17 * 3_600),
+            timeZone: TimeZone(secondsFromGMT: 8 * 3_600)!)
+
+        #expect(utc.todayDateKey == "2026-08-17")
+        #expect(utc.days == [WeeklyQuotaDailyUsage(
+            date: "2026-08-17", usedPercentagePoints: 13, isPartial: true)])
+        #expect(east.todayDateKey == "2026-08-18")
+        #expect(east.days == [
+            WeeklyQuotaDailyUsage(date: "2026-08-17", usedPercentagePoints: 3, isPartial: true),
+            WeeklyQuotaDailyUsage(date: "2026-08-18", usedPercentagePoints: 10, isPartial: false),
+        ])
+        #expect(east.todayUsedPercentagePoints == 10)
+        #expect(east.yesterdayUsedPercentagePoints == 3)
+        #expect(east.yesterdayIsPartial)
+    }
+
     private let start = Date(timeIntervalSince1970: 1_786_924_800)
 
     private func snapshot(_ used: Double, hour: Double, cycleStart: Date? = nil) -> QuotaSnapshot {

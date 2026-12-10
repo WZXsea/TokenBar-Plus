@@ -58,7 +58,8 @@ Formal release (default; required):
 Optional:
   NOTARYTOOL_KEYCHAIN_PATH  Explicit keychain for a profile.
   NOTARYTOOL_TIMEOUT        notarytool --wait timeout (default: 30m).
-  TOKENBAR_VERSION          CFBundleShortVersionString override.
+  TOKENBAR_RELEASE_TAG      GitHub release tag, e.g. v0.1.1-plus.2.
+  TOKENBAR_VERSION          Bundle version override. Must agree with the release tag.
   TOKENBAR_BUILD_NUMBER     CFBundleVersion override.
   TOKENBAR_BUNDLE_IDENTIFIER Bundle identifier override.
   TOKENBAR_RELEASE_DIR      Artifact directory.
@@ -111,10 +112,11 @@ done
 [[ -f "$THIRD_PARTY_LICENSES" ]] || die \
   "missing $THIRD_PARTY_LICENSES; run Scripts/generate_licenses.sh before packaging"
 
-DEFAULT_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$INFO_PLIST")"
+RELEASE_TAG="$(bash "$ROOT/Scripts/resolve_release_tag.sh")"
+RELEASE_VERSION="${RELEASE_TAG#v}"
 DEFAULT_BUILD_NUMBER="$(plutil -extract CFBundleVersion raw -o - "$INFO_PLIST")"
 DEFAULT_BUNDLE_IDENTIFIER="$(plutil -extract CFBundleIdentifier raw -o - "$INFO_PLIST")"
-VERSION="${TOKENBAR_VERSION:-$DEFAULT_VERSION}"
+VERSION="${RELEASE_VERSION%%[-+]*}"
 BUILD_NUMBER="${TOKENBAR_BUILD_NUMBER:-$DEFAULT_BUILD_NUMBER}"
 BUNDLE_IDENTIFIER="${TOKENBAR_BUNDLE_IDENTIFIER:-$DEFAULT_BUNDLE_IDENTIFIER}"
 [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || die "unsafe TOKENBAR_VERSION: $VERSION"
@@ -125,7 +127,7 @@ MODE_SUFFIX=""
 if [[ "$NOTARIZE" == "0" ]]; then
   MODE_SUFFIX="-build-only"
 fi
-RELEASE_DIR="${TOKENBAR_RELEASE_DIR:-$ROOT/dist/$APP_NAME-$VERSION$MODE_SUFFIX}"
+RELEASE_DIR="${TOKENBAR_RELEASE_DIR:-$ROOT/dist/$APP_NAME-$RELEASE_VERSION$MODE_SUFFIX}"
 if [[ "$RELEASE_DIR" != /* ]]; then
   RELEASE_DIR="$ROOT/$RELEASE_DIR"
 fi
@@ -176,12 +178,13 @@ fi
 NOTARY_TIMEOUT="${NOTARYTOOL_TIMEOUT:-30m}"
 [[ "$NOTARY_TIMEOUT" =~ ^[0-9]+[smh]?$ ]] || die "invalid NOTARYTOOL_TIMEOUT: $NOTARY_TIMEOUT"
 
-ARCHIVE_NAME="$APP_NAME-$VERSION-macos-universal.zip"
+ARCHIVE_NAME="$APP_NAME-$RELEASE_VERSION-macos-universal.zip"
 CHECKSUM_NAME="$ARCHIVE_NAME.sha256"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "TokenBar release dry run"
   echo "  mode: $([[ "$NOTARIZE" == "1" ]] && echo 'Developer ID + notarization' || echo 'build-only; not distributable')"
+  echo "  release tag: $RELEASE_TAG"
   echo "  version/build: $VERSION ($BUILD_NUMBER)"
   echo "  bundle identifier: $BUNDLE_IDENTIFIER"
   echo "  architectures: arm64, x86_64"
@@ -292,6 +295,7 @@ cp "$THIRD_PARTY_LICENSES" "$APP_PATH/Contents/Resources/ThirdPartyLicenses.html
 for notice in LICENSE THIRD_PARTY_NOTICES.md; do
   [[ ! -f "$ROOT/$notice" ]] || cp "$ROOT/$notice" "$APP_PATH/Contents/Resources/$notice"
 done
+plutil -replace TokenBarReleaseTag -string "$RELEASE_TAG" "$APP_PATH/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP_PATH/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP_PATH/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_IDENTIFIER" "$APP_PATH/Contents/Info.plist"

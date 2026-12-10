@@ -34,10 +34,11 @@ use tokenbar_helper::{
     StatisticsTimeZone,
 };
 
-const DEFAULT_DAYS: usize = 30;
+use tokenbar_helper::workbuddy;
 use tokenbar_helper::zcode::{parse_local_zcode_messages, load_zcode_session_titles, extract_request_detail as extract_zcode_request_detail, LocalParseOptions as ZCodeParseOptions};
 
-const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--custom-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper serve\n       tokenbar-helper price-quote --platform codex|claude|grok|antigravity|zcode --model ID --service-tier standard|fast [--home-dir PATH] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|zcode] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]";
+const DEFAULT_DAYS: usize = 30;
+const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--custom-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper serve\n       tokenbar-helper price-quote --platform codex|claude|grok|antigravity|zcode|workbuddy --model ID --service-tier standard|fast [--home-dir PATH] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|zcode|workbuddy] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotConfig {
@@ -130,6 +131,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     )
                 }
                 "zcode" => extract_zcode_request_detail(&config.session_path, config.start_ms, config.end_ms),
+                workbuddy::PLATFORM => workbuddy::extract_request_detail(
+                    &config.session_path, config.start_ms, config.end_ms,
+                ),
                 "grok" => extract_grok_request_detail(
                     &config.session_path,
                     config.start_ms,
@@ -282,6 +286,9 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     let zcode_options=ZCodeParseOptions {home_dir:home_dir.clone(),use_env_roots,since:Some(parse_first_day.format("%Y-%m-%d").to_string()),until:Some(parse_last_day.format("%Y-%m-%d").to_string())};
     let mut zcode_messages=parse_local_zcode_messages(zcode_options.clone()).map_err(io::Error::other)?;
     session_titles.extend(load_zcode_session_titles(&zcode_options));
+    let (workbuddy_messages, workbuddy_titles) =
+        workbuddy::load_activity(home_dir.as_deref(), parse_first_day, parse_last_day);
+    session_titles.extend(workbuddy_titles);
     let antigravity_home_dir = home_dir.clone();
     let grok_messages = parse_local_grok_messages(GrokParseOptions {
         home_dir,
@@ -319,6 +326,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
     messages.extend(grok_messages);
     messages.extend(antigravity_messages);
     messages.extend(zcode_messages);
+    messages.extend(workbuddy_messages);
     if let Some(pricing) = custom_pricing {
         pricing.apply(&mut messages);
     }
@@ -665,8 +673,8 @@ fn parse_price_quote_args(
             Some("--platform") => {
                 let value = args.next().ok_or("--platform requires a value")?;
                 let value = value.to_str().ok_or("--platform must be valid UTF-8")?;
-                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "zcode") {
-                    return Err("--platform must be codex, claude, grok, antigravity, or zcode".into());
+                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "zcode" | workbuddy::PLATFORM) {
+                    return Err("--platform must be codex, claude, grok, antigravity, zcode, or workbuddy".into());
                 }
                 platform = Some(value.to_string());
             }
@@ -789,9 +797,9 @@ fn parse_request_detail_args(
             Some("--platform") => {
                 let value = args.next().ok_or("--platform requires a value")?;
                 let value = value.to_str().ok_or("--platform must be valid UTF-8")?;
-                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "zcode") {
+                if !matches!(value, "codex" | "claude" | "grok" | "antigravity" | "zcode" | workbuddy::PLATFORM) {
                     return Err(
-                        "--platform must be codex, claude, grok, antigravity, or zcode".to_string()
+                        "--platform must be codex, claude, grok, antigravity, zcode, or workbuddy".to_string()
                     );
                 }
                 platform = value.to_string();

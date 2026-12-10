@@ -18,6 +18,12 @@ cargo test --manifest-path Helper/Cargo.toml --locked
 
 `package_app.sh` 默认创建当前主机架构的 ad-hoc 签名开发构建。正式对外分发可使用上游保留的 `Scripts/release_app.sh`，配置 Developer ID 和 Apple 公证；完整参数见 [上游说明](https://github.com/wuruoye/TokenBar#build-and-run)。
 
+## 更新检查与发行标签
+
+macOS 客户端通过本仓库的 GitHub Releases 检查更新，包含标记为预发布的 Plus 版本。弹窗从对应发布正文读取更新说明，下载按钮优先打开适配当前 Mac 的 DMG。
+
+为尚未打 Git 标签的新版本打包时，传入即将发布的完整标签，例如 `TOKENBAR_RELEASE_TAG=v0.1.2-plus.1 ./Scripts/package_app.sh`。两个 macOS 打包脚本都会在签名前写入 `TokenBarReleaseTag`。GitHub 标签任务自动采用该次标签，本地开发构建采用当前提交最近的发行标签。无 Git 元数据的源码包使用 `Resources/Info.plist` 中的标签。
+
 ## DMG 拖拽安装界面
 
 `Scripts/build_dmg.py` 将现有应用包封装为带中文背景的安装磁盘。打开 DMG 后，左侧为 TokenBar，右侧为指向 `/Applications` 的“应用程序”入口，用户拖动应用即可安装。打包保留输入应用的内容与签名方式；预览版使用 ad-hoc 签名，Apple 公证待完成。
@@ -31,7 +37,7 @@ mkdir -p dist
 .build/dmg-tools/bin/python Scripts/build_dmg.py \
   --app TokenBar.app \
   --background Resources/Installer/background.png \
-  --output dist/TokenBar-Plus-v0.1.1-plus.1-macos-arm64.dmg
+  --output dist/TokenBar-Plus-v0.1.2-plus.1-macos-arm64.dmg
 ```
 
 `--app` 也可指向其他已打包的应用路径。上述输出文件名对应本次 Apple Silicon 预览版，其他构建应按实际版本与架构命名。`Scripts/requirements-dmg.txt` 锁定 DMG 工具依赖；背景图片随源码保存，窗口布局由脚本生成。
@@ -41,11 +47,11 @@ mkdir -p dist
 分发前挂载 DMG，核对安装窗口、应用签名与架构，并为实际上传文件生成校验值：
 
 ```bash
-hdiutil verify dist/TokenBar-Plus-v0.1.1-plus.1-macos-arm64.dmg
-shasum -a 256 dist/TokenBar-Plus-v0.1.1-plus.1-macos-arm64.dmg
+hdiutil verify dist/TokenBar-Plus-v0.1.2-plus.1-macos-arm64.dmg
+shasum -a 256 dist/TokenBar-Plus-v0.1.2-plus.1-macos-arm64.dmg
 ```
 
-当前性能优化版本的标签为 `v0.1.1-plus.1`，应用内版本为 `0.1.1`、构建号 `2`。DMG 与 ZIP 使用各自的版本化文件名，共同列入 `SHA256SUMS.txt`；历史标签与资产保留。发行内容与适用范围见[本版说明](releases/v0.1.1-plus.1.md)。
+本次预览版的标签为 `v0.1.2-plus.1`，应用内版本为 `0.1.2`、构建号 `3`。DMG 与 ZIP 使用各自的版本化文件名，共同列入 `SHA256SUMS.txt`；历史标签与资产保留。发行内容与适用范围见[本版说明](releases/v0.1.2-plus.1.md)。
 
 ## 常驻 helper 与开发覆盖
 

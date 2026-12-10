@@ -29,6 +29,7 @@ struct SessionLauncher {
     private let launchGrokSession: (SessionSummary) -> Bool
     private let launchAntigravityWorkspace: (String) -> Bool
     private let launchZCodeApplication: () -> Bool
+    private let launchWorkBuddyApplication: () -> Bool
 
     init(
         openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
@@ -46,6 +47,12 @@ struct SessionLauncher {
                 return false
             }
             return NSWorkspace.shared.open(application)
+        },
+        launchWorkBuddyApplication: @escaping () -> Bool = {
+            guard let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.tencent.workbuddy.mac") else {
+                return false
+            }
+            return NSWorkspace.shared.open(application)
         })
     {
         self.openURL = openURL
@@ -53,9 +60,16 @@ struct SessionLauncher {
         self.launchGrokSession = launchGrokSession
         self.launchAntigravityWorkspace = launchAntigravityWorkspace
         self.launchZCodeApplication = launchZCodeApplication
+        self.launchWorkBuddyApplication = launchWorkBuddyApplication
     }
 
     func open(_ session: SessionSummary) throws {
+        if session.platformID == .workbuddy {
+            guard self.launchWorkBuddyApplication() else {
+                throw SessionLauncherError.applicationUnavailable(.workbuddy)
+            }
+            return
+        }
         // ZCode currently opens at application level; no per-session URL is assumed.
         if session.platformID == .zcode {
             guard self.launchZCodeApplication() else {

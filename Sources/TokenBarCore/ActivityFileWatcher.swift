@@ -158,6 +158,7 @@ struct ActivityFilePaths: Sendable {
             root("CLAUDE_CONFIG_DIR", fallback: ".claude").appendingPathComponent("projects"),
             root("GROK_HOME", fallback: ".grok").appendingPathComponent("sessions"),
             root("ANTIGRAVITY_HOME", fallback: ".gemini/antigravity").appendingPathComponent("conversations"),
+            root("WORKBUDDY_CONFIG_DIR", fallback: ".workbuddy").appendingPathComponent("projects"),
         ]
         // ZCode's override is a home-level base; each base contains .zcode/cli.
         // Its legacy setting lives in the default home's .zcode/v2/setting.json.

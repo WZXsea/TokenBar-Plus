@@ -1,0 +1,51 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use File::Path qw(make_path);
+use File::Temp qw(tempfile);
+use JSON::PP;
+use Scalar::Util qw(looks_like_number);
+
+my $json = JSON::PP->new->utf8->canonical;
+my $input = do { local $/; <STDIN> };
+my $status = eval { $json->decode($input // '') };
+exit 0 unless ref($status) eq 'HASH'
+    && ($status->{product} // '') eq 'antigravity'
+    && ref($status->{quota}) eq 'HASH';
+
+my %quota;
+for my $id (keys %{ $status->{quota} }) {
+    my $bucket = $status->{quota}{$id};
+    next unless $id =~ /\A[A-Za-z0-9_-]{1,80}\z/ && ref($bucket) eq 'HASH';
+    my $fraction = $bucket->{remaining_fraction};
+    next unless defined($fraction) && !ref($fraction) && looks_like_number($fraction)
+        && $fraction >= 0 && $fraction <= 1;
+
+    my %sample = (remaining_fraction => 0 + $fraction);
+    if (JSON::PP::is_bool($bucket->{disabled})) {
+        $sample{disabled} = $bucket->{disabled};
+    }
+    my $reset = $bucket->{reset_time};
+    if (defined($reset) && !ref($reset)
+        && $reset =~ /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z/) {
+        $sample{reset_time} = $reset;
+    }
+    $quota{$id} = \%sample;
+}
+exit 0 unless grep { !$_->{disabled} } values %quota;
+
+my %snapshot = (observed_at => time, quota => \%quota);
+my $plan = $status->{plan_tier};
+if (defined($plan) && !ref($plan) && $plan =~ /\A[A-Za-z][A-Za-z0-9 _().-]{0,63}\z/) {
+    $snapshot{plan_tier} = $plan;
+}
+
+umask 0077;
+my $directory = "$ENV{HOME}/Library/Application Support/TokenBar";
+make_path($directory);
+my ($handle, $temp) = tempfile('.antigravity-cli-quota.XXXXXX', DIR => $directory, UNLINK => 1);
+binmode($handle, ':raw');
+print {$handle} $json->encode(\%snapshot) or die "Could not write Antigravity quota: $!\n";
+close($handle) or die "Could not close Antigravity quota: $!\n";
+rename($temp, "$directory/antigravity-cli-quota.json")
+    or die "Could not publish Antigravity quota: $!\n";

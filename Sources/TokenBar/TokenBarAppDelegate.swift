@@ -22,6 +22,7 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
                     DemoClaudeQuotaProvider(),
                     DemoGrokQuotaProvider(),
                     DemoAntigravityQuotaProvider(),
+                    DemoWorkBuddyQuotaProvider(),
                 ],
                 activityService: DemoActivityProvider(),
                 cache: nil,
@@ -56,6 +57,7 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
                 ClaudeQuotaService(),
                 GrokQuotaService(),
                 AntigravityQuotaService(),
+                WorkBuddyQuotaService(),
             ],
             activityService: synchronizedActivity,
             quotaCache: QuotaSnapshotCache(),
@@ -66,7 +68,20 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
     private var requestDetailService: (any RequestDetailProviding)?
     private var statusController: TokenBarStatusItemController?
     private var settingsWindowController: SettingsWindowController?
+    private var updateWindow: SoftwareUpdateWindowController?
+    lazy var softwareUpdates: SoftwareUpdateController? = {
+        guard let tag = Bundle.main.object(forInfoDictionaryKey: "TokenBarReleaseTag") as? String else { return nil }
+        return SoftwareUpdateController(installedTag: tag) { [weak self] release in
+            guard let self else { return }
+            if self.updateWindow?.releaseTag != release.tag {
+                self.updateWindow?.close()
+                self.updateWindow = SoftwareUpdateWindowController(release: release, installedTag: tag)
+            }
+            self.updateWindow?.present()
+        }
+    }()
     private var previewTask: Task<Void, Never>?
+    private var workBuddyQuotaInvalidation: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
@@ -164,12 +179,26 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
         self.model.quotaResetHandler = { [weak self] event in
             self?.handleQuotaReset(event)
         }
+        NotificationCenter.default.addObserver(self,
+            selector: #selector(self.workBuddyAccountAuthorizationChanged(_:)),
+            name: .workBuddyAccountAuthorizationChanged, object: nil)
         controller.start()
+        #if DEBUG
+        if environment["TOKENBAR_DEMO_MODE"] != "1" { self.softwareUpdates?.start() }
+        #else
+        self.softwareUpdates?.start()
+        #endif
+        if CommandLine.arguments.contains("--connect-workbuddy"), self.settings.showsWorkBuddy {
+            WorkBuddyAccountConnection.shared.showLogin()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        self.softwareUpdates?.stop()
+        self.updateWindow?.close()
         self.previewTask?.cancel()
         self.previewTask = nil
+        NotificationCenter.default.removeObserver(self, name: .workBuddyAccountAuthorizationChanged, object: nil)
         self.memoryTelemetryController.stop()
         self.model.quotaResetHandler = nil
         self.model.stop()
@@ -181,10 +210,28 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
         self.requestDetailService = nil
     }
 
+    @objc private func workBuddyAccountAuthorizationChanged(_ notification: Notification) {
+        if WorkBuddyAccountConnection.shared.isAuthorizing {
+            self.workBuddyQuotaInvalidation = Task { [weak self] in
+                await self?.model.clearQuota(for: .workbuddy)
+            }
+            return
+        }
+        let invalidation = self.workBuddyQuotaInvalidation
+        self.workBuddyQuotaInvalidation = nil
+        Task { [weak self] in
+            await invalidation?.value
+            guard let self, self.settings.showsWorkBuddy,
+                  !WorkBuddyAccountConnection.shared.isAuthorizing else { return }
+            await self.model.refreshQuota(for: .workbuddy)
+        }
+    }
+
     private func showSettings() {
         if self.settingsWindowController?.window?.isVisible != true {
             self.settingsWindowController = SettingsWindowController(
                 settings: self.settings,
+                softwareUpdates: self.softwareUpdates,
                 memoryTelemetry: self.memoryTelemetryController,
                 activitySync: self.activitySyncController,
                 syncNow: { [weak self] in

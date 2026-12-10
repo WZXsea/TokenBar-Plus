@@ -9,16 +9,17 @@ struct DemoQuotaProvider: QuotaProviding {
 
     func fetchQuota() async throws -> QuotaSnapshot {
         let now = Date()
+        let showsQuotaDays = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_QUOTA_DAYS"] == "1"
         var object: [String: Any] = [
             "session": [
-                "usedPercent": 37,
+                "usedPercent": showsQuotaDays ? 4 : 37,
                 "windowMinutes": 300,
                 "resetsAt": now.addingTimeInterval(2.4 * 3600).timeIntervalSinceReferenceDate,
             ],
             "weekly": [
-                "usedPercent": 31,
+                "usedPercent": showsQuotaDays ? 61 : 31,
                 "windowMinutes": 10_080,
-                "resetsAt": now.addingTimeInterval(3.2 * 86_400).timeIntervalSinceReferenceDate,
+                "resetsAt": now.addingTimeInterval((showsQuotaDays ? 4.375 : 3.2) * 86_400).timeIntervalSinceReferenceDate,
             ],
             "resetCredits": [
                 "availableCount": 2,
@@ -56,10 +57,13 @@ struct DemoQuotaDayHistoryCache: WeeklyQuotaUsageCaching {
                 weekly: QuotaWindowSnapshot(usedPercent: used, windowMinutes: weekly.windowMinutes, resetsAt: weekly.resetsAt),
                 resetCredits: nil, updatedAt: date)
         }
-        let baseline = sample(12, at: today.addingTimeInterval(-2 * 86_400 + 3_600))
-        guard let history = WeeklyQuotaUsageHistory.starting(with: baseline) else { return [:] }
-        return [.codex: history.recording(sample(20, at: today.addingTimeInterval(-86_400 + 3_600)))
-            .recording(sample(31, at: quota.updatedAt.addingTimeInterval(-1)))]
+        guard let end = weekly.resetsAt, let minutes = weekly.windowMinutes else { return [:] }
+        let start = end.addingTimeInterval(-Double(minutes) * 60)
+        guard var history = WeeklyQuotaUsageHistory.starting(with: sample(0, at: start.addingTimeInterval(1))) else { return [:] }
+        history = history.recording(sample(13, at: start.addingTimeInterval(10)))
+        history = history.recording(sample(30, at: today.addingTimeInterval(-2 * 86_400 + 82_800)))
+        history = history.recording(sample(45, at: today.addingTimeInterval(-86_400 + 43_200)))
+        return [.codex: history.recording(sample(weekly.usedPercent, at: quota.updatedAt.addingTimeInterval(-1)))]
     }
     func saveWeeklyQuotaUsage(_ histories: [TokenPlatform: WeeklyQuotaUsageHistory]) async throws {}
 }
@@ -122,6 +126,33 @@ struct DemoAntigravityQuotaProvider: QuotaProviding {
                 "usedPercent": 17,
                 "windowMinutes": 10_080,
                 "resetsAt": now.addingTimeInterval(1.5 * 86_400).timeIntervalSinceReferenceDate,
+            ],
+            "updatedAt": now.timeIntervalSinceReferenceDate,
+        ]
+        return try JSONDecoder().decode(
+            QuotaSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: object))
+    }
+}
+
+struct DemoWorkBuddyQuotaProvider: QuotaProviding {
+    let platform = TokenPlatform.workbuddy
+
+    func fetchQuota() async throws -> QuotaSnapshot {
+        if ProcessInfo.processInfo.environment["TOKENBAR_DEMO_WORKBUDDY_CREDITS"] == "unavailable" {
+            throw NSError(domain: "TokenBar.DemoWorkBuddy", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "WorkBuddy 积分暂时无法读取。"])
+        }
+        let now = Date()
+        let object: [String: Any] = [
+            "planType": "Pro",
+            "accountCredits": [
+                "remaining": 1_425.5,
+                "groups": [
+                    ["name": "套餐积分", "remaining": 1_225.5,
+                     "expiresAt": now.addingTimeInterval(11 * 86_400).timeIntervalSinceReferenceDate],
+                    ["name": "活动积分", "remaining": 200],
+                ],
             ],
             "updatedAt": now.timeIntervalSinceReferenceDate,
         ]
@@ -402,6 +433,31 @@ struct DemoActivityProvider: ActivityProviding {
                     weeklyRequestCount[platform, default: 0] += platformRequestCount
                     weeklySessionCount[platform, default: 0] += platformSessionCount
                 }
+                let modelParts: [(String, DemoTokenCounter)]
+                if platform == .codex && ProcessInfo.processInfo.environment["TOKENBAR_DEMO_MANY_MODELS"] == "1" {
+                    var remainder = platformTokens
+                    var parts: [(String, DemoTokenCounter)] = []
+                    for index in 1...14 {
+                        let part = platformTokens.scaled(numerator: 1, denominator: 15)
+                        parts.append(("fixture-model-\(index)", part))
+                        remainder = remainder.subtracting(part)
+                    }
+                    parts.append(("fixture-model-15", remainder))
+                    modelParts = parts
+                } else if platform == .codex {
+                    let sol = platformTokens.scaled(numerator: 4 + wave % 3, denominator: 10)
+                    let terra = platformTokens.scaled(numerator: 2 + wave % 2, denominator: 10)
+                    modelParts = [("gpt-6.1-sol", sol), ("gpt-6.1-terra", terra),
+                                  ("gpt-6-astra", platformTokens.subtracting(sol).subtracting(terra))]
+                } else {
+                    modelParts = [(model, platformTokens)]
+                }
+                let modelRows: [[String: Any]] = modelParts.map { name, usage in
+                    ["platform": platform.rawValue, "model": name, "provider": provider,
+                     "tokens": usage.object,
+                     "costUsd": platformCost * Double(usage.total) / Double(max(1, platformTokens.total)),
+                     "requestCount": platformRequestCount, "sessionCount": platformSessionCount]
+                }
                 sourceDays[platform, default: []].append([
                     "date": formatter.string(from: date),
                     "tokens": platformTokens.object,
@@ -413,15 +469,7 @@ struct DemoActivityProvider: ActivityProviding {
                     "firstTokenSampleCount": platformRequestCount,
                     "requestCount": platformRequestCount,
                     "sessionCount": platformSessionCount,
-                    "models": [[
-                        "platform": platform.rawValue,
-                        "model": model,
-                        "provider": provider,
-                        "tokens": platformTokens.object,
-                        "costUsd": platformCost,
-                        "requestCount": platformRequestCount,
-                        "sessionCount": platformSessionCount,
-                    ]],
+                    "models": modelRows,
                 ])
             }
             days.append([
@@ -550,19 +598,23 @@ struct DemoActivityProvider: ActivityProviding {
         ]
         // This path transforms only the synthetic object above. It never opens
         // a provider database, transcript, cache, or pricing file.
-        let previewObject = demoEnvironment["TOKENBAR_DEMO_SCOPE"] == "zcode"
-            ? self.zcodePreviewObject(object) : object
+        let previewScope = demoEnvironment["TOKENBAR_DEMO_SCOPE"].flatMap(DashboardScope.init(rawValue:))
+        let previewObject = switch previewScope {
+        case .zcode: self.platformPreviewObject(object, platform: .zcode)
+        case .workbuddy: self.platformPreviewObject(object, platform: .workbuddy)
+        default: object
+        }
         return try JSONDecoder().decode(ActivitySnapshot.self, from: JSONSerialization.data(withJSONObject: previewObject))
     }
 
-    private func zcodePreviewObject(_ object: [String: Any]) -> [String: Any] {
+    private func platformPreviewObject(_ object: [String: Any], platform: TokenPlatform) -> [String: Any] {
         func transform(_ value: Any) -> Any {
             if let values = value as? [Any] { return values.map(transform) }
             if let dictionary = value as? [String: Any] {
                 var mapped = dictionary.mapValues(transform)
                 if dictionary["platform"] as? String == "codex" {
-                    mapped["platform"] = "zcode"
-                    if let duration = dictionary["modelDurationMs"] as? Int,
+                    mapped["platform"] = platform.rawValue
+                    if platform == .zcode, let duration = dictionary["modelDurationMs"] as? Int,
                        let firstToken = dictionary["timeToFirstTokenMs"] as? Int {
                         mapped["modelDurationMs"] = duration + firstToken
                     }
@@ -774,13 +826,17 @@ enum DemoPreviewRenderer {
         let showsGrok = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_GROK"] != "0"
         let showsAntigravity = ProcessInfo.processInfo
             .environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] != "0"
-        let showsZCode = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SCOPE"] == "zcode"
-            && ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_ZCODE"] != "0"
+        let showsZCode = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_ZCODE"] == "1"
+            || (ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SCOPE"] == "zcode"
+                && ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_ZCODE"] != "0")
+        let showsWorkBuddy = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SCOPE"] == "workbuddy"
+            || ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] == "1"
         let visibleScopes = DashboardScope.visibleScopes(
             showsClaude: showsClaude,
             showsGrok: showsGrok,
             showsAntigravity: showsAntigravity,
-            showsZCode: showsZCode)
+            showsZCode: showsZCode,
+            showsWorkBuddy: showsWorkBuddy)
         if !visibleScopes.contains(model.scope) {
             model.scope = .codex
         }
@@ -792,23 +848,28 @@ enum DemoPreviewRenderer {
         let height = DashboardSummaryView.preferredHeight(
             quota: model.quotaState(for: model.scope.platform).value,
             providesQuota: model.providesQuota(for: model.scope.platform),
+            platform: model.scope.platform,
             showsClaude: showsClaude,
             showsGrok: showsGrok,
             showsAntigravity: showsAntigravity,
             showsZCode: showsZCode,
+            showsWorkBuddy: showsWorkBuddy,
             sections: sections)
+        let scheme: ColorScheme = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_COLOR_SCHEME"] == "dark" ? .dark : .light
         let content = DashboardSummaryView(
             model: model,
             showsClaude: showsClaude,
             showsGrok: showsGrok,
             showsAntigravity: showsAntigravity,
             showsZCode: showsZCode,
+            showsWorkBuddy: showsWorkBuddy,
             usesWeekdayWeeklyPacing: false,
             accentColor: .purple,
-            sections: sections)
+            sections: sections,
+            onConnectWorkBuddy: {})
             .frame(width: 384, height: height, alignment: .top)
-            .background(Color.white)
-            .environment(\.colorScheme, .light)
+            .background(scheme == .dark ? Color(nsColor: .darkGray) : Color.white)
+            .environment(\.colorScheme, scheme)
         let host = NSHostingView(rootView: content)
         host.frame = NSRect(x: 0, y: 0, width: 384, height: height)
         let canvas = DemoRowPreviewCanvas(frame: host.bounds)

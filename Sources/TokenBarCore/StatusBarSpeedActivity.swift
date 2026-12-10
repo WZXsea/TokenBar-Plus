@@ -24,13 +24,8 @@ public struct StatusBarSpeedActivity: Equatable, Sendable {
             guard timestamp > 0, Double(timestamp) <= nowMs else { return }
             latest = max(latest ?? timestamp, timestamp)
         }
-        for session in snapshot.sessions where session.platformID == platform {
-            observe(session.startedAtMs)
-            observe(session.endedAtMs)
-            for request in session.requests where request.platformID == platform {
-                observe(request.startedAtMs)
-                observe(request.endedAtMs)
-            }
+        for sample in RecordedSpeedSamples.newestFirst(snapshot: snapshot, platform: platform) {
+            observe(sample.request.endedAtMs)
         }
         guard let latest else {
             self.isActive = false

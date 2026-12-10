@@ -4,6 +4,7 @@ import TokenBarCore
 
 struct TokenBarSettingsView: View {
     @Bindable var settings: TokenBarSettings
+    let softwareUpdates: SoftwareUpdateController?
     @Bindable var loginItem: LoginItemController
     let memoryTelemetry: MemoryTelemetryController?
     let activitySync: ActivitySyncController?
@@ -16,6 +17,7 @@ struct TokenBarSettingsView: View {
 
     init(
         settings: TokenBarSettings,
+        softwareUpdates: SoftwareUpdateController? = nil,
         loginItem: LoginItemController = .shared,
         memoryTelemetry: MemoryTelemetryController? = nil,
         activitySync: ActivitySyncController? = nil,
@@ -26,6 +28,7 @@ struct TokenBarSettingsView: View {
         observedPricingModels: [ObservedPricingModel] = [])
     {
         self.settings = settings
+        self.softwareUpdates = softwareUpdates
         self.loginItem = loginItem
         self.memoryTelemetry = memoryTelemetry
         self.activitySync = activitySync
@@ -78,13 +81,36 @@ struct TokenBarSettingsView: View {
                 }
             }
 
+            if let updates = self.softwareUpdates {
+                @Bindable var updates = updates
+                Section("软件更新") {
+                    Toggle("自动检查新版本", isOn: $updates.automaticallyChecks)
+                    HStack {
+                        Text("当前版本 " + updates.installedTag)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(updates.isChecking ? "正在检查…" : "检查更新") { updates.checkNow() }
+                            .disabled(updates.isChecking)
+                    }
+                    if let status = updates.statusText {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             Section("平台") {
                 Toggle("显示 Claude Code", isOn: self.$settings.showsClaude)
                 Toggle("显示 Grok Build", isOn: self.$settings.showsGrok)
                 Toggle("显示 Antigravity", isOn: self.$settings.showsAntigravity)
                 Toggle("显示 ZCode", isOn: self.$settings.showsZCode)
+                Toggle("显示 WorkBuddy", isOn: self.$settings.showsWorkBuddy)
+                if self.settings.showsWorkBuddy {
+                    Button("连接 WorkBuddy 官网…") {
+                        WorkBuddyAccountConnection.shared.showLogin()
+                    }
+                }
 
-                Text("显示各平台的今日／每周区域及仪表盘标签页。更改立即生效。")
+                Text("在菜单栏和仪表盘显示已启用的平台。更改立即生效。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -104,7 +130,7 @@ struct TokenBarSettingsView: View {
 
                 Toggle("显示速率折线图", isOn: self.$settings.showsStatusBarSpeedChart)
 
-                Text("折线图展示最近最多 30 轮有效速率样本，并随刷新更新。上下行均可选择隐藏。")
+                Text("折线图展示最近最多 30 轮有效速率样本。WorkBuddy 在额度行显示可用积分。上下行均可选择隐藏。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -151,6 +177,24 @@ struct TokenBarSettingsView: View {
                 Text("将每周使用进度分配至五个工作日。周六和周日维持预期用量。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Picker("表盘指针", selection: self.$settings.quotaGaugePointer) {
+                    ForEach(QuotaGaugePointer.allCases) { pointer in
+                        Text(pointer.displayName).tag(pointer)
+                    }
+                }
+
+                Picker("指针位置", selection: self.$settings.quotaGaugeMount) {
+                    ForEach(QuotaGaugeMount.allCases) { mount in
+                        Text(mount.displayName).tag(mount)
+                    }
+                }
+
+                Picker("表盘线条", selection: self.$settings.quotaGaugeOutline) {
+                    ForEach(QuotaGaugeOutline.allCases) { outline in
+                        Text(outline.displayName).tag(outline)
+                    }
+                }
             }
 
             if let activitySync = self.activitySync {
@@ -266,7 +310,7 @@ struct TokenBarSettingsView: View {
                 }
             }
 
-            Section("更新") {
+            Section("数据刷新") {
                 Picker("后台刷新间隔", selection: self.$settings.refreshInterval) {
                     ForEach(TokenBarRefreshInterval.allCases) { interval in
                         Text(interval.displayName).tag(interval)
@@ -303,6 +347,7 @@ struct TokenBarSettingsView: View {
                 Spacer()
                 Button("恢复默认设置") {
                     self.settings.resetToDefaults()
+                    self.softwareUpdates?.automaticallyChecks = true
                     self.loginItem.setEnabled(false)
                 }
             }

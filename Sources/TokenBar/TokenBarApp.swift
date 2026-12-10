@@ -9,6 +9,7 @@ struct TokenBarApp: App {
         Settings {
             TokenBarSettingsView(
                 settings: .shared,
+                softwareUpdates: self.appDelegate.softwareUpdates,
                 memoryTelemetry: self.appDelegate.memoryTelemetryController,
                 activitySync: self.appDelegate.activitySyncController,
                 syncNow: {

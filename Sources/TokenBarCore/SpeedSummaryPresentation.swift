@@ -1,7 +1,6 @@
 import Foundation
 
-/// A platform-specific view of recorded generation speeds. Durations retain the
-/// existing physical-request weighting used by the activity and session menus.
+/// Latest role-scoped observation plus a separately labelled all-agent daily rate.
 public struct SpeedSummaryPresentation: Equatable, Sendable {
     public struct Sample: Equatable, Sendable {
         public let turnID: String
@@ -17,21 +16,15 @@ public struct SpeedSummaryPresentation: Equatable, Sendable {
     public let latestSample: Sample?
     public let todayTokensPerSecond: Double?
 
-    public init(snapshot: ActivitySnapshot?, platform: TokenPlatform) {
+    public init(snapshot: ActivitySnapshot?, platform: TokenPlatform, scope: SpeedAgentScope = .main) {
         guard let snapshot else {
             self.latestSample = nil
             self.todayTokensPerSecond = nil
             return
         }
 
-        self.latestSample = RecordedSpeedTurns.newestFirst(snapshot: snapshot, platform: platform).first.map { observation in
-            let turn = observation.turn
-            return Sample(
-                turnID: turn.id,
-                endedAtMs: turn.endedAtMs,
-                tokensPerSecond: observation.tokensPerSecond,
-                timeToFirstTokenMs: turn.timeToFirstTokenMs.flatMap { $0 >= 0 ? $0 : nil })
-        }
+        self.latestSample = RecordedSpeedSamples.newestFirst(
+            snapshot: snapshot, platform: platform, scope: scope).first?.summarySample
 
         // Source totals cover all of today's observations, including sessions
         // outside the recent-session list. Never substitute an all-time rate.
@@ -59,9 +52,12 @@ public struct SpeedSummaryPresentation: Equatable, Sendable {
     }
 
     public static func helpText(for platform: TokenPlatform) -> String {
-        platform == .zcode
-            ? "输出 Token ÷ 模型请求总耗时，含首 Token 等待；工具执行耗时独立。输出包含推理 Token。"
-            : "速率统计输出与推理 token，按实际请求耗时加权。曲线按模型分别绘制；悬停查看原始样本。"
+        if platform == .workbuddy {
+            return "按模型调用统计。生成速率为输出 token（含推理）除以扣除首 token 等待后的生成时长。"
+        }
+        return platform == .zcode
+            ? "默认展示主智能体，子智能体可切换查看。输出与推理 Token ÷ 模型请求总耗时，含首 Token 等待；工具耗时另计。今日全体均速含主、子智能体。"
+            : "默认展示主智能体最近一轮的模型样本，子智能体可切换查看；同轮调用可能已合并。速率为输出与推理 Token ÷ 来源记录的模型耗时。Codex 有生成起点时将首 Token 等待另计；工具耗时独立。今日全体均速含主、子智能体，按耗时加权。"
     }
 
     public var latestSpeedValueText: String {

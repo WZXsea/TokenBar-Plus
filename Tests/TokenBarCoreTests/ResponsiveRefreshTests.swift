@@ -77,6 +77,23 @@ private actor ResponsiveQuotaProvider: QuotaProviding {
     }
 }
 
+private actor DelayedQuotaCache: QuotaSnapshotCaching {
+    private var pending: CheckedContinuation<Void, Never>?
+    var isLoading: Bool { self.pending != nil }
+
+    func loadQuotas() async throws -> [TokenPlatform: QuotaSnapshot] {
+        await withCheckedContinuation { self.pending = $0 }
+        return [.codex: TestFixtures.quota(usedPercent: 25)]
+    }
+
+    func saveQuotas(_ snapshots: [TokenPlatform: QuotaSnapshot]) async throws {}
+
+    func finishLoad() {
+        self.pending?.resume()
+        self.pending = nil
+    }
+}
+
 private final class ResponsiveTestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value = Date(timeIntervalSince1970: 1_800_000_000)
@@ -88,6 +105,22 @@ private final class ResponsiveTestClock: @unchecked Sendable {
 @MainActor
 @Suite("Responsive local refresh")
 struct ResponsiveRefreshTests {
+    @Test("Changing accounts discards a previous quota still loading from disk")
+    func clearsOldAccountDuringStartup() async {
+        let cache = DelayedQuotaCache()
+        let model = DashboardModel(quotaService: ResponsiveQuotaProvider(),
+                                   activityService: ResponsiveActivityProvider(), cache: nil, quotaCache: cache)
+        _ = model.updateQuotaRefreshEnabled(false, for: .codex)
+        let startup = Task { await model.start() }
+        let loading = await self.eventually { await cache.isLoading }
+        #expect(loading)
+        await model.clearQuota(for: .codex)
+        await cache.finishLoad()
+        await startup.value
+        defer { model.stop() }
+        #expect(model.quotaState(for: .codex).value == nil)
+    }
+
     @Test("Active source events and a burst during a scan coalesce into one follow-up")
     func sourceEventsRefreshAndCatchUp() async {
         let activity = ResponsiveActivityProvider()

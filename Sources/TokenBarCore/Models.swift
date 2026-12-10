@@ -25,6 +25,7 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
         case .grok: "Grok"
         case .antigravity: "Antigravity"
         case .zcode: "ZCode"
+        case .workbuddy: "WorkBuddy"
         default: self.rawValue.capitalized
         }
     }
@@ -36,6 +37,7 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
         case .grok: "G"
         case .antigravity: "AG"
         case .zcode: "Z"
+        case .workbuddy: "WB"
         default: String(self.displayName.prefix(1))
         }
     }
@@ -45,6 +47,7 @@ public struct TokenPlatform: RawRepresentable, Codable, Equatable, Hashable, Ide
     public static let grok = TokenPlatform(rawValue: "grok")
     public static let antigravity = TokenPlatform(rawValue: "antigravity")
     public static let zcode = TokenPlatform(rawValue: "zcode")
+    public static let workbuddy = TokenPlatform(rawValue: "workbuddy")
 }
 
 public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiable, Sendable {
@@ -53,6 +56,7 @@ public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiabl
     case grok
     case antigravity
     case zcode
+    case workbuddy
 
     public var id: String { self.rawValue }
 
@@ -63,6 +67,7 @@ public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiabl
         case .grok: TokenPlatform.grok.displayName
         case .antigravity: TokenPlatform.antigravity.displayName
         case .zcode: TokenPlatform.zcode.displayName
+        case .workbuddy: TokenPlatform.workbuddy.displayName
         }
     }
 
@@ -73,6 +78,7 @@ public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiabl
         case .grok: .grok
         case .antigravity: .antigravity
         case .zcode: .zcode
+        case .workbuddy: .workbuddy
         }
     }
 
@@ -84,7 +90,8 @@ public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiabl
         showsClaude: Bool,
         showsGrok: Bool,
         showsAntigravity: Bool,
-        showsZCode: Bool = false) -> [Self]
+        showsZCode: Bool = false,
+        showsWorkBuddy: Bool = false) -> [Self]
     {
         Self.allCases.filter { scope in
             switch scope {
@@ -93,6 +100,7 @@ public enum DashboardScope: String, Codable, CaseIterable, Hashable, Identifiabl
             case .grok: showsGrok
             case .antigravity: showsAntigravity
             case .zcode: showsZCode
+            case .workbuddy: showsWorkBuddy
             }
         }
     }
@@ -269,6 +277,7 @@ public struct QuotaResetCreditsSnapshot: Codable, Equatable, Sendable {
 public enum QuotaSnapshotOrigin: String, Codable, Equatable, Sendable {
     case liveProvider
     case claudeDesktop
+    case antigravityCLI
 }
 
 public struct QuotaSnapshot: Codable, Equatable, Sendable {
@@ -278,6 +287,7 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public let updatedAt: Date
     public let origin: QuotaSnapshotOrigin?
     public let planType: String?
+    public let accountCredits: WorkBuddyAccountCredits?
 
     public init(
         session: QuotaWindowSnapshot?,
@@ -285,7 +295,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         resetCredits: QuotaResetCreditsSnapshot?,
         updatedAt: Date,
         origin: QuotaSnapshotOrigin? = nil,
-        planType: String? = nil)
+        planType: String? = nil,
+        accountCredits: WorkBuddyAccountCredits? = nil)
     {
         self.session = session
         self.weekly = weekly
@@ -293,6 +304,7 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
         self.origin = origin
         self.planType = planType
+        self.accountCredits = accountCredits
     }
 
     /// Uses provider metadata only; the presence of a quota window does not imply a plan.

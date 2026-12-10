@@ -10,30 +10,35 @@ struct DashboardSummaryView: View {
     let showsGrok: Bool
     let showsAntigravity: Bool
     var showsZCode: Bool = false
+    var showsWorkBuddy: Bool = false
     let usesWeekdayWeeklyPacing: Bool
     let accentColor: Color
     var sections: [TokenBarDashboardSection] = DashboardSummaryView.defaultSections
+    var onConnectWorkBuddy: (() -> Void)?
 
     static func preferredHeight(
         quota: QuotaSnapshot?,
         providesQuota: Bool = true,
+        platform: TokenPlatform = .codex,
         showsClaude: Bool,
         showsGrok: Bool,
         showsAntigravity: Bool,
         showsZCode: Bool = false,
+        showsWorkBuddy: Bool = false,
         sections: [TokenBarDashboardSection] = DashboardSummaryView.defaultSections) -> CGFloat
     {
         DashboardLayout.headerHeight(
             showsClaude: showsClaude,
             showsGrok: showsGrok,
             showsAntigravity: showsAntigravity,
-            showsZCode: showsZCode)
-            + self.summarySections(sections, providesQuota: providesQuota).reduce(0) { total, section in
+            showsZCode: showsZCode,
+            showsWorkBuddy: showsWorkBuddy)
+            + self.summarySections(sections, providesQuota: providesQuota, platform: platform).reduce(0) { total, section in
                 total + (section == .activity
                     ? ActivitySummarySection.preferredHeight + 1
                     : DashboardSectionContentView.preferredHeight(
                         for: section, quota: quota, showsWeeklyUsage: sections.contains(.quota) && sections.contains(.weeklyReset),
-                        providesQuota: providesQuota))
+                        providesQuota: providesQuota, platform: platform))
             }
     }
 
@@ -45,16 +50,19 @@ struct DashboardSummaryView: View {
                 showsGrok: self.showsGrok,
                 showsAntigravity: self.showsAntigravity,
                 showsZCode: self.showsZCode,
+                showsWorkBuddy: self.showsWorkBuddy,
                 accentColor: self.accentColor,
                 onSelectScope: nil)
                 .frame(height: DashboardLayout.headerHeight(
                     showsClaude: self.showsClaude,
                     showsGrok: self.showsGrok,
                     showsAntigravity: self.showsAntigravity,
-                    showsZCode: self.showsZCode))
+                    showsZCode: self.showsZCode,
+                    showsWorkBuddy: self.showsWorkBuddy))
             ForEach(Self.summarySections(
                 self.sections,
-                providesQuota: self.model.providesQuota(for: self.model.scope.platform)), id: \.self)
+                providesQuota: self.model.providesQuota(for: self.model.scope.platform),
+                platform: self.model.scope.platform), id: \.self)
             { section in
                 if section == .activity {
                     Divider().padding(.horizontal, 12).frame(height: 1)
@@ -71,7 +79,8 @@ struct DashboardSummaryView: View {
                         model: self.model,
                         usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                         accentColor: self.accentColor,
-                        showsWeeklyUsage: self.sections.contains(.quota) && self.sections.contains(.weeklyReset))
+                        showsWeeklyUsage: self.sections.contains(.quota) && self.sections.contains(.weeklyReset),
+                        onConnectWorkBuddy: self.onConnectWorkBuddy)
                 }
             }
         }
@@ -80,7 +89,8 @@ struct DashboardSummaryView: View {
 
     static func summarySections(
         _ sections: [TokenBarDashboardSection],
-        providesQuota: Bool) -> [TokenBarDashboardSection]
+        providesQuota: Bool,
+        platform: TokenPlatform = .codex) -> [TokenBarDashboardSection]
     {
         var seen: Set<TokenBarDashboardSection> = []
         return sections.filter { section in
@@ -88,11 +98,17 @@ struct DashboardSummaryView: View {
             switch section {
             case .speed, .today, .activity: return true
             case .quota: return providesQuota
-            case .weeklyReset: return providesQuota && !sections.contains(.quota)
+            case .weeklyReset:
+                return providesQuota && platform != .workbuddy && !sections.contains(.quota)
             case .memory, .recentSessions: return false
             }
         }
     }
+}
+
+@MainActor @Observable
+final class QuotaMenuPresentation {
+    var openedAt: Date?
 }
 
 /// The independently hosted, fixed-height summary sections used by the menu.
@@ -103,21 +119,30 @@ struct DashboardSectionContentView: View {
     let accentColor: Color
     var showsResetCredits = true
     var showsWeeklyUsage = false
+    var onConnectWorkBuddy: (() -> Void)?
+
+    var quotaSettings: TokenBarSettings = .shared
+    var quotaPresentation: QuotaMenuPresentation?
 
     static func preferredHeight(
         for section: TokenBarDashboardSection,
         quota: QuotaSnapshot?,
         showsResetCredits: Bool = true,
         showsWeeklyUsage: Bool = false,
-        providesQuota: Bool = true) -> CGFloat
+        providesQuota: Bool = true,
+        platform: TokenPlatform = .codex) -> CGFloat
     {
         switch section {
         case .speed: SpeedSummarySection.preferredHeight + 1
+        case .quota where platform == .workbuddy:
+            WorkBuddyCreditsSection.preferredHeight(for: quota?.accountCredits) + 1
         case .quota:
             DashboardLayout.quotaHeight(quota: quota) + 1
                 + (showsWeeklyUsage ? 40 : 0)
                 - (!showsResetCredits && quota?.resetCredits != nil ? DashboardLayout.resetCreditsIncrement : 0)
-        case .today: DashboardLayout.todayHeight + 1 - (providesQuota ? 0 : DashboardLayout.todayQuotaUsageHeight)
+        case .today:
+            DashboardLayout.todayHeight + 1
+                - (providesQuota && platform != .workbuddy ? 0 : DashboardLayout.todayQuotaUsageHeight)
         case .weeklyReset: DashboardLayout.weeklyResetActivityHeight + 1
         case .activity, .memory, .recentSessions: 0
         }
@@ -127,11 +152,12 @@ struct DashboardSectionContentView: View {
     var body: some View {
         switch self.section {
         case .speed, .quota, .today, .weeklyReset:
-            let quota = self.model.quotaState(for: self.model.scope.platform).value
+            let platform = self.model.scope.platform
+            let quota = self.model.quotaState(for: platform).value
             let height = Self.preferredHeight(
                 for: self.section, quota: quota, showsResetCredits: self.showsResetCredits,
                 showsWeeklyUsage: self.showsWeeklyUsage,
-                providesQuota: self.model.providesQuota(for: self.model.scope.platform))
+                providesQuota: self.model.providesQuota(for: platform), platform: platform)
             VStack(spacing: 0) {
                 Divider().padding(.horizontal, 12).frame(height: 1)
                 self.sectionContent
@@ -154,11 +180,15 @@ struct DashboardSectionContentView: View {
                 snapshot: self.model.visibleActivitySnapshot,
                 platform: platform,
                 accentColor: self.accentColor)
+        case .quota where platform == .workbuddy:
+            WorkBuddyCreditsSection(state: quotaState, accentColor: self.accentColor, onConnect: self.onConnectWorkBuddy)
         case .quota:
             QuotaSummarySection(
                 state: quotaState,
+                platform: platform,
                 usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
-                accentColor: self.accentColor,
+                settings: self.quotaSettings,
+                entrance: self.quotaPresentation?.openedAt,
                 showsResetCredits: self.showsResetCredits,
                 showsWeeklyUsage: self.showsWeeklyUsage,
                 weeklyUsage: self.model.visibleActivitySnapshot?.weeklySinceReset,
@@ -168,7 +198,7 @@ struct DashboardSectionContentView: View {
                 state: self.model.visibleActivity,
                 weeklyQuotaUsage: self.model.weeklyQuotaUsageToday(for: platform),
                 dayBreakdown: self.model.weeklyQuotaDayBreakdown(for: platform),
-                showsQuotaUsage: self.model.providesQuota(for: platform),
+                showsQuotaUsage: self.model.providesQuota(for: platform) && platform != .workbuddy,
                 usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                 accentColor: self.accentColor)
         case .weeklyReset:
@@ -184,10 +214,11 @@ struct DashboardSectionContentView: View {
 }
 
 struct SpeedSummarySection: View {
-    static let preferredHeight: CGFloat = 164
+    static let preferredHeight: CGFloat = 176
     let snapshot: ActivitySnapshot?
     let platform: TokenPlatform
     let accentColor: Color
+    @State private var selectedScope: SpeedAgentScope = .main
     @State private var selectedModel: String? = {
         #if DEBUG
         return ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SPEED_MODEL"]
@@ -197,7 +228,7 @@ struct SpeedSummarySection: View {
     }()
 
     private var selection: SpeedModelPresentation {
-        SpeedModelPresentation(snapshot: self.snapshot, platform: self.platform, model: self.selectedModel)
+        SpeedModelPresentation(snapshot: self.snapshot, platform: self.platform, scope: self.selectedScope, model: self.selectedModel)
     }
 
     var body: some View {
@@ -207,7 +238,15 @@ struct SpeedSummarySection: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(SpeedSummaryPresentation.title(for: self.platform)).font(.system(size: 12, weight: .semibold))
                 Spacer()
-                Text("最近一轮").font(.system(size: 10)).foregroundStyle(.secondary)
+                Picker("智能体", selection: self.$selectedScope) {
+                    ForEach(SpeedAgentScope.allCases, id: \.self) { scope in
+                        Text(scope.displayName).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .labelsHidden()
+                .frame(width: 112)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(presentation.latestSpeedValueText)
@@ -218,7 +257,7 @@ struct SpeedSummarySection: View {
                 Spacer()
             }
             HStack {
-                self.metric(self.selectedModel == nil ? "今日平均" : "样本均速",
+                self.metric(self.selectedModel == nil ? "今日全体均速" : "样本均速",
                     value: self.selectedModel == nil ? presentation.todaySpeedText
                         : selection.sampleTokensPerSecond.map { SpeedSummaryPresentation.rateValueText($0) + " tok/s" } ?? "—")
                 Spacer(minLength: 4)
@@ -238,7 +277,8 @@ struct SpeedSummarySection: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 5)
         .frame(height: Self.preferredHeight, alignment: .topLeading)
-        .onChange(of: self.platform) { self.selectedModel = nil }
+        .onChange(of: self.platform) { self.selectedModel = nil; self.selectedScope = .main }
+        .onChange(of: self.selectedScope) { self.selectedModel = nil }
         .onChange(of: selection.models) { _, models in
             if let selectedModel = self.selectedModel, !models.contains(selectedModel) { self.selectedModel = nil }
         }
@@ -276,8 +316,6 @@ enum DashboardLayout {
     static let headerHeight: CGFloat = 64
     static let compactHeaderHeight: CGFloat = 28
     private static let unavailableQuotaHeight: CGFloat = 48
-    private static let weeklyQuotaHeight: CGFloat = 71
-    private static let fiveHourQuotaIncrement: CGFloat = 54
     static let resetCreditsIncrement: CGFloat = 24
     static let todayHeight: CGFloat = 112
     static let todayQuotaUsageHeight: CGFloat = 18
@@ -287,32 +325,35 @@ enum DashboardLayout {
         showsClaude: Bool,
         showsGrok: Bool,
         showsAntigravity: Bool,
-        showsZCode: Bool = false) -> CGFloat
+        showsZCode: Bool = false,
+        showsWorkBuddy: Bool = false) -> CGFloat
     {
         DashboardScope.visibleScopes(
             showsClaude: showsClaude,
             showsGrok: showsGrok,
             showsAntigravity: showsAntigravity,
-            showsZCode: showsZCode).count > 1
+            showsZCode: showsZCode,
+            showsWorkBuddy: showsWorkBuddy).count > 1
             ? self.headerHeight
             : self.compactHeaderHeight
     }
 
-    static func quotaHeight(
-        hasWeekly: Bool,
-        hasFiveHour: Bool,
-        hasResetCredits: Bool) -> CGFloat
-    {
-        (hasWeekly ? self.weeklyQuotaHeight : self.unavailableQuotaHeight)
-            + (hasFiveHour ? self.fiveHourQuotaIncrement : 0)
-            + (hasResetCredits ? self.resetCreditsIncrement : 0)
+    static func gaugeSize(for quota: QuotaSnapshot) -> CGFloat {
+        quota.weekly != nil && quota.session != nil ? 116 : 98
+    }
+
+    static func showsDayLegend(for quota: QuotaSnapshot) -> Bool {
+        guard let weekly = quota.weekly else { return false }
+        return weekly.usageKnown && weekly.usedPercent.isFinite && weekly.usedPercent > 0
     }
 
     static func quotaHeight(quota: QuotaSnapshot?) -> CGFloat {
-        self.quotaHeight(
-            hasWeekly: quota?.weekly != nil,
-            hasFiveHour: quota?.session != nil,
-            hasResetCredits: quota?.resetCredits != nil)
+        let creditHeight = quota?.resetCredits == nil ? 0 : self.resetCreditsIncrement
+        guard let quota, quota.weekly != nil || quota.session != nil else {
+            return self.unavailableQuotaHeight + creditHeight
+        }
+        // Header, its spacing and the two vertical insets surround the fixed-size dial.
+        return 36 + self.gaugeSize(for: quota) + (self.showsDayLegend(for: quota) ? 18 : 0) + creditHeight
     }
 }
 
@@ -322,6 +363,7 @@ struct DashboardHeaderView: View {
     let showsGrok: Bool
     let showsAntigravity: Bool
     var showsZCode: Bool = false
+    var showsWorkBuddy: Bool = false
     let accentColor: Color
     let onSelectScope: ((DashboardScope) -> Void)?
 
@@ -330,7 +372,8 @@ struct DashboardHeaderView: View {
             showsClaude: self.showsClaude,
             showsGrok: self.showsGrok,
             showsAntigravity: self.showsAntigravity,
-            showsZCode: self.showsZCode)
+            showsZCode: self.showsZCode,
+            showsWorkBuddy: self.showsWorkBuddy)
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Text("TokenBar")
@@ -387,6 +430,8 @@ private struct DashboardScopeSelector: View {
                         size: 10.5,
                         weight: self.selection == scope ? .semibold : .medium))
                     .foregroundStyle(self.selection == scope ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 3)
                     .background {
@@ -427,9 +472,21 @@ struct QuotaPlanBadgePresentation: Equatable {
 
     init?(snapshot: QuotaSnapshot?) {
         guard let snapshot, let title = snapshot.planDisplayName else { return nil }
-        self.title = ["pro", "plus"].contains(title.lowercased()) ? title.uppercased() : title
-        self.style = title.caseInsensitiveCompare("Pro") == .orderedSame ? .premium : .standard
-        self.helpText = "套餐：\(title)" + (snapshot.planType.map { " · \($0)" } ?? "")
+        let label: String
+        switch title.lowercased() {
+        case "pro", "google ai pro", "google ai pro (paid)": label = "PRO"
+        case "plus", "google ai plus": label = "PLUS"
+        case "google ai ultra": label = "ULTRA"
+        case "google ai ultra lite", "google ai ultra (lite)": label = "ULTRA LITE"
+        case "google ai pro (trial)": label = "PRO TRIAL"
+        case "google ai free": label = "Free"
+        case "gemini enterprise": label = "Enterprise"
+        default: label = title
+        }
+        self.title = label
+        self.style = ["PRO", "ULTRA", "ULTRA LITE"].contains(label) ? .premium : .standard
+        let rawDetail = snapshot.planType.flatMap { $0 == title ? nil : " · \($0)" }
+        self.helpText = "套餐：\(title)" + (rawDetail ?? "")
     }
 }
 
@@ -470,10 +527,98 @@ private struct QuotaPlanBadge: View {
     }
 }
 
+private struct WorkBuddyCreditsSection: View {
+    let state: DashboardSourceState<QuotaSnapshot>
+    let accentColor: Color
+    let onConnect: (() -> Void)?
+
+    static func preferredHeight(for credits: WorkBuddyAccountCredits?) -> CGFloat {
+        credits.map { 58 + CGFloat($0.groups.count) * 18 } ?? 48
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("积分余额")
+                    .font(.system(size: 12, weight: .semibold))
+                if let plan = QuotaPlanBadgePresentation(snapshot: self.state.value) {
+                    QuotaPlanBadge(presentation: plan)
+                        .frame(height: 14)
+                }
+                Spacer()
+                if let error = self.state.errorMessage {
+                    let needsLogin = error == WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription
+                    Text(needsLogin ? "待连接" : "刷新失败")
+                        .font(.system(size: 10))
+                        .foregroundStyle(needsLogin ? Color.secondary : .orange)
+                        .help(error)
+                } else if self.state.isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                if let onConnect = self.onConnect, !self.state.isRefreshing,
+                   self.state.value?.accountCredits == nil || self.state.errorMessage != nil {
+                    Button(action: onConnect) {
+                        Label("连接 WorkBuddy 官网", systemImage: "arrow.up.right.square")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(self.accentColor)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let snapshot = self.state.value, let credits = snapshot.accountCredits {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(self.points(credits.remaining))
+                        .font(.system(size: 19, weight: .semibold, design: .rounded))
+                        .foregroundStyle(self.accentColor)
+                        .monospacedDigit()
+                    Text("积分")
+                    Spacer()
+                    Text("\(self.state.errorMessage == nil ? "采样于" : "上次采样") \(snapshot.updatedAt.compactQuotaTimeText)")
+                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+
+                ForEach(credits.groups.indices, id: \.self) { index in
+                    let group = credits.groups[index]
+                    HStack(spacing: 6) {
+                        Text(group.name)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let expiry = group.expiresAt {
+                            Text([group.dateLabel, expiry.compactQuotaTimeText].compactMap { $0 }.joined(separator: " "))
+                                .foregroundStyle(.secondary)
+                                .help(expiry.formatted(date: .long, time: .shortened))
+                        }
+                        Text("\(self.points(group.remaining)) 积分")
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 10.5))
+                    .frame(height: 13)
+                }
+            } else {
+                InlinePlaceholder(text: self.state.isRefreshing ? "正在获取积分余额…" : "积分快照待获取")
+                    .help(self.state.errorMessage ?? "积分余额待获取")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+
+    private func points(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...2)))
+    }
+}
+
 private struct QuotaSummarySection: View {
     let state: DashboardSourceState<QuotaSnapshot>
+    let platform: TokenPlatform
     let usesWeekdayWeeklyPacing: Bool
-    let accentColor: Color
+    let settings: TokenBarSettings
+    let entrance: Date?
     var showsResetCredits = true
     var showsWeeklyUsage = false
     var weeklyUsage: ActivityRangeSummary?
@@ -489,7 +634,23 @@ private struct QuotaSummarySection: View {
                         .frame(height: 14)
                 }
                 Spacer()
-                if self.state.errorMessage != nil {
+                if self.platform == .antigravity, let error = self.state.errorMessage {
+                    HStack(spacing: 4) {
+                        if let sample = self.state.value {
+                            Text("上次采样 \(sample.updatedAt.compactQuotaTimeText)")
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("刷新失败").foregroundStyle(.orange)
+                    }
+                    .font(.system(size: 10))
+                    .lineLimit(1)
+                    .help(error)
+                } else if let snapshot = self.state.value, snapshot.origin == .antigravityCLI {
+                    Text("CLI · \(snapshot.updatedAt.compactQuotaTimeText)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .help(self.sampleText(snapshot))
+                } else if self.state.errorMessage != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
@@ -497,25 +658,13 @@ private struct QuotaSummarySection: View {
                 }
             }
 
-            if let snapshot = self.state.value, let weekly = snapshot.weekly {
-                WeeklyQuotaProgressRow(
-                    window: weekly,
-                    measuredAt: snapshot.updatedAt,
-                    usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
-                    accentColor: self.accentColor,
-                    dayBreakdown: self.dayBreakdown)
+            if let snapshot = self.state.value, snapshot.weekly != nil || snapshot.session != nil {
+                QuotaDialReadout(snapshot: snapshot, days: self.dayBreakdown,
+                    weekdaysOnly: self.usesWeekdayWeeklyPacing, settings: self.settings,
+                    entrance: self.entrance, showsCachedReset: self.showsCachedReset,
+                    distinguishesExpiredReset: self.platform == .antigravity)
             } else {
-                InlinePlaceholder(
-                    text: self.state.isRefreshing
-                        ? "正在加载每周额度…"
-                        : "每周额度待获取")
-            }
-
-            if let fiveHour = self.state.value?.session {
-                QuotaProgressRow(
-                    title: "5 小时",
-                    window: fiveHour,
-                    accentColor: self.accentColor)
+                InlinePlaceholder(text: self.state.isRefreshing ? "正在加载额度…" : "额度待获取")
             }
 
             if self.showsWeeklyUsage {
@@ -553,265 +702,23 @@ private struct QuotaSummarySection: View {
         WeeklyResetUsagePresentation.summary(quota: self.state.value, usage: self.weeklyUsage)
     }
 
+    private var showsCachedReset: Bool {
+        self.platform == .antigravity && self.state.errorMessage != nil
+    }
+
     private func sampleText(_ snapshot: QuotaSnapshot) -> String {
         let age = snapshot.updatedAt.compactPastText
         switch snapshot.origin {
+        case .antigravityCLI:
+            return "Antigravity CLI · 采样于\(age)"
         case .claudeDesktop:
             return "Claude Desktop · \(age)"
         case .liveProvider:
+            if self.platform == .antigravity { return "Antigravity · 采样于\(age)" }
             return "Anthropic · \(age)"
         case nil:
             return "采样于\(age)"
         }
-    }
-}
-
-private struct WeeklyQuotaProgressRow: View {
-    let window: QuotaWindowSnapshot
-    let measuredAt: Date
-    let usesWeekdayWeeklyPacing: Bool
-    let accentColor: Color
-    var dayBreakdown: WeeklyQuotaDayBreakdown?
-
-    var body: some View {
-        if let reset = self.window.resetsAt,
-           reset > Date(),
-           let pacing = self.window.weeklyPacing(
-               at: self.measuredAt,
-               weekdaysOnly: self.usesWeekdayWeeklyPacing)
-        {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("每周")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text("· \(self.resetText)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 6)
-                    Text("剩余 \(Int((100 - pacing.actualUsedPercent).rounded()))%")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                }
-
-                WeeklyQuotaSegmentedBar(
-                    pacing: pacing,
-                    tint: self.accentColor,
-                    dayBreakdown: self.dayBreakdown)
-                HStack(spacing: 10) {
-                    self.dayLegend("今日", value: self.dayBreakdown?.todayUsedPercentagePoints,
-                        color: self.accentColor, partial: self.dayBreakdown?.todayIsPartial ?? false)
-                    self.dayLegend("昨日", value: self.dayBreakdown?.yesterdayUsedPercentagePoints,
-                        color: TokenBarPalette.yesterday(for: self.accentColor), partial: self.dayBreakdown?.yesterdayIsPartial ?? false)
-                    self.dayLegend("更早/未分日", value: self.dayBreakdown?.earlierUsedPercentagePoints,
-                        color: .secondary.opacity(0.55), partial: false)
-                    Spacer(minLength: 0)
-                }
-                .font(.system(size: 9))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help("按当前统计时区归属采样增量；开始追踪前的累计用量归入更早/未分日。")
-
-            }
-            .help(self.helpText(pacing))
-        } else {
-            QuotaProgressRow(
-                title: "每周",
-                window: self.window,
-                accentColor: self.accentColor)
-        }
-    }
-
-    private func dayLegend(_ title: String, value: Double?, color: Color, partial: Bool) -> some View {
-        HStack(spacing: 3) {
-            Circle().fill(color).frame(width: 4, height: 4)
-            Text(title + " " + QuotaDayText.value(value, partial: partial,
-                adjusted: self.dayBreakdown?.wasAdjustedForQuotaCorrection ?? false))
-        }
-    }
-
-    private var tint: Color {
-        switch self.window.remainingPercent {
-        case ..<10: .red
-        case ..<20: .orange
-        default: self.accentColor
-        }
-    }
-
-    private var resetText: String {
-        guard let reset = self.window.resetsAt else { return "重置时间待获取" }
-        return "\(reset.compactFutureText)重置"
-    }
-
-    private func deltaText(_ pacing: WeeklyQuotaPacing) -> String {
-        let delta = pacing.deltaPercentagePoints
-        guard abs(delta) >= 1 else { return "符合进度" }
-        return "\(delta > 0 ? "高于" : "低于")\(Int(abs(delta).rounded()))pp"
-    }
-
-    private func deltaColor(_ pacing: WeeklyQuotaPacing) -> Color {
-        let delta = pacing.deltaPercentagePoints
-        if delta >= 1 {
-            return .orange
-        }
-        if delta <= -1 {
-            return TokenBarPalette.mint
-        }
-        return .secondary
-    }
-
-    private func helpText(_ pacing: WeeklyQuotaPacing) -> String {
-        let start = pacing.windowStart.formatted(date: .abbreviated, time: .shortened)
-        let end = pacing.windowEnd.formatted(date: .abbreviated, time: .shortened)
-        let paceDescription = pacing.weekdaysOnly
-            ? "每段对应一个从零点开始的完整工作日；进度按工作日推进。"
-            : "每段对应额度周期的七分之一。"
-        return "每周周期：\(start) – \(end)。\(paceDescription)"
-            + "已用 \(Int(pacing.actualUsedPercent.rounded()))%；"
-            + "匀速进度为 \(Int(pacing.expectedUsedPercent.rounded()))%，\(self.deltaText(pacing))。"
-    }
-}
-
-private struct WeeklyQuotaSegmentedBar: View {
-    let pacing: WeeklyQuotaPacing
-    let tint: Color
-    var dayBreakdown: WeeklyQuotaDayBreakdown?
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                HStack(spacing: 3) {
-                    ForEach(0 ..< self.pacing.segmentCount, id: \.self) { index in
-                        GeometryReader { segment in
-                            ZStack(alignment: .leading) {
-                                Rectangle()
-                                    .fill(Color.secondary.opacity(0.15))
-                                if let days = self.dayBreakdown {
-                                    self.dayFill(in: segment.size.width, index: index, days: days)
-                                } else {
-                                    Rectangle().fill(self.tint)
-                                        .frame(width: segment.size.width * self.fillFraction(for: index))
-                                }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                        }
-                    }
-                }
-                .frame(height: 8)
-
-                Capsule()
-                    .fill(Color.primary.opacity(0.72))
-                    .frame(width: 1.5, height: 12)
-                    .position(
-                        x: self.markerX(in: proxy.size.width),
-                        y: proxy.size.height / 2)
-            }
-        }
-        .frame(height: 12)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(self.accessibilityText)
-    }
-
-    private func dayFill(in width: CGFloat, index: Int, days: WeeklyQuotaDayBreakdown) -> some View {
-        let segmentPercent = 100 / Double(self.pacing.segmentCount)
-        let start = Double(index) * segmentPercent
-        let end = start + segmentPercent
-        let earlier = days.earlierUsedPercentagePoints
-        let yesterday = days.yesterdayUsedPercentagePoints ?? 0
-        return ZStack(alignment: .leading) {
-            self.coloredInterval(start: 0, end: earlier, color: .secondary.opacity(0.55),
-                segmentStart: start, segmentEnd: end, width: width)
-            self.coloredInterval(start: earlier, end: earlier + yesterday, color: TokenBarPalette.yesterday(for: self.tint),
-                segmentStart: start, segmentEnd: end, width: width)
-            self.coloredInterval(start: earlier + yesterday, end: days.totalUsedPercent, color: self.tint,
-                segmentStart: start, segmentEnd: end, width: width)
-        }
-    }
-
-    private func coloredInterval(start: Double, end: Double, color: Color,
-        segmentStart: Double, segmentEnd: Double, width: CGFloat) -> some View {
-        let left = max(segmentStart, start)
-        let right = min(segmentEnd, end)
-        let fraction = max(0, right - left) / (segmentEnd - segmentStart)
-        return Rectangle().fill(color).frame(width: width * fraction)
-            .offset(x: width * max(0, left - segmentStart) / (segmentEnd - segmentStart))
-    }
-
-    private func fillFraction(for index: Int) -> Double {
-        let segmentPercent = 100 / Double(self.pacing.segmentCount)
-        let segmentStart = Double(index) * segmentPercent
-        return ((self.pacing.actualUsedPercent - segmentStart) / segmentPercent).clamped(to: 0 ... 1)
-    }
-
-    private func markerX(in width: CGFloat) -> CGFloat {
-        let raw = width * CGFloat(self.pacing.expectedUsedPercent / 100)
-        return raw.clamped(to: 1 ... max(1, width - 1))
-    }
-
-    private var accessibilityText: String {
-        let delta = self.pacing.deltaPercentagePoints
-        let comparison = abs(delta) < 1
-            ? "符合进度"
-            : "比预计进度\(delta > 0 ? "高" : "低")\(Int(abs(delta).rounded()))个百分点"
-        return "每周额度，已用百分之\(Int(self.pacing.actualUsedPercent.rounded()))，"
-            + "预计百分之\(Int(self.pacing.expectedUsedPercent.rounded()))，\(comparison)。"
-    }
-}
-
-private struct QuotaProgressRow: View {
-    let title: String
-    let window: QuotaWindowSnapshot
-    let accentColor: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(self.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                Spacer()
-                if self.window.usageKnown {
-                    Text("剩余 \(Int(self.window.remainingPercent.clamped(to: 0 ... 100).rounded()))%")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                }
-            }
-
-            if self.window.usageKnown {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.17))
-                        Capsule()
-                            .fill(self.tint)
-                            .frame(
-                                width: proxy.size.width
-                                    * self.window.remainingPercent.clamped(to: 0 ... 100) / 100)
-                    }
-                }
-                .frame(height: 6)
-            } else {
-                Text("用量待获取")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            Text(self.resetText)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var tint: Color {
-        switch self.window.remainingPercent {
-        case ..<10: .red
-        case ..<20: .orange
-        default: self.accentColor
-        }
-    }
-
-    private var resetText: String {
-        guard let reset = self.window.resetsAt, reset > Date() else {
-            return "重置时间待获取"
-        }
-        return "\(reset.compactFutureText)重置"
     }
 }
 
@@ -1135,7 +1042,7 @@ private struct TodaySummarySection: View {
                         Spacer()
                     }
                     .font(.system(size: 10))
-                    .help("占完整周额度的比例，按统计日累计已记录增量，包含当日重置前的用量；额度条按当前周期分色。≥ 表示当天部分记录；≈ 表示校正估算。")
+                    .help("占完整周额度的比例，按统计日累计已记录增量，包含当日重置前的用量；表盘仅统计本周期。≥ 表示当天的部分记录，≈ 表示校正估算。")
                 }
 
                 TokenStackedBar(tokens: totals.tokens, accentColor: self.accentColor)
@@ -1147,7 +1054,8 @@ private struct TodaySummarySection: View {
                     accentColor: self.accentColor,
                     showsBar: false,
                     showsMetadata: false,
-                    showsTotalCost: false)
+                    showsTotalCost: false,
+                    showsCachePercentage: true)
             } else {
                 HStack {
                     Text("今日")
@@ -1216,6 +1124,7 @@ struct ActivityTotalsBreakdown: View {
     var showsBar = true
     var showsMetadata = true
     var showsTotalCost = true
+    var showsCachePercentage = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1237,10 +1146,11 @@ struct ActivityTotalsBreakdown: View {
             }
             HStack(spacing: 16) {
                 TokenLegend(
-                    label: "缓存",
+                    label: self.showsCachePercentage ? "缓存 \(self.totals.tokens.cachePercentageText)" : "缓存",
                     value: self.totals.tokens.displayedCache,
                     costUsd: self.totals.tokenCosts?.displayedCache,
                     color: TokenBarPalette.mint)
+                    .help("命中率为缓存读取量占全部输入 token 的比例。")
                 TokenLegend(
                     label: "推理",
                     value: self.totals.tokens.reasoning,
@@ -1382,12 +1292,6 @@ private struct InlinePlaceholder: View {
 }
 
 private enum TokenBarPalette {
-    static func yesterday(for today: Color) -> Color {
-        guard let rgb = NSColor(today).usingColorSpace(.deviceRGB) else { return self.blue }
-        return rgb.blueComponent >= rgb.redComponent && rgb.blueComponent >= rgb.greenComponent * 0.9
-            ? self.orange : self.blue
-    }
-
     static let indigo = Color(red: 0.48, green: 0.41, blue: 0.86)
     static let blue = Color(red: 0.28, green: 0.58, blue: 0.88)
     static let mint = Color(red: 0.24, green: 0.69, blue: 0.59)
@@ -1470,7 +1374,12 @@ extension WeeklyQuotaDailyUsage {
     }
 }
 
-private extension Date {
+extension Date {
+    var compactQuotaTimeText: String {
+        self.formatted(.dateTime.month(.twoDigits).day(.twoDigits)
+            .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
+
     var compactPastText: String {
         let seconds = max(0, Int(Date().timeIntervalSince(self)))
         switch seconds {
