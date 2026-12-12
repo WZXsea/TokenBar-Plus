@@ -16,8 +16,8 @@ describe("downloaded snapshot merging",()=>{
     expect(merged.today.tokens.output).toBe(400);
     expect(merged.days[0].tokens.output).toBe(400);
     expect(merged.rangeTotals?.tokens.output).toBe(400);
-    expect(merged.sources[0].today.tokenCosts?.output).toBe(4);
-    expect(merged.sources[0].days[0].models[0].tokens.output).toBe(400);
+    expect(merged.sources![0].today.tokenCosts?.output).toBe(4);
+    expect(merged.sources![0].days[0].models[0].tokens.output).toBe(400);
     expect(merged.sessions.map(sessionKey)).toHaveLength(2);
     expect(new Set(merged.sessions.map(sessionKey)).size).toBe(2);
     expect(mergedSnapshot(local,incoming)).toEqual(merged);
@@ -31,19 +31,37 @@ describe("downloaded snapshot merging",()=>{
   });
   it("keeps the local weekly cycle when another device reports a different reset",()=>{
     const local=fixture(100),matching=fixture(200),other=fixture(300);
-    other.sources[0].weeklySinceReset!.startedAtMs=456;
+    other.sources![0].weeklySinceReset!.startedAtMs=456;
     const merged=mergedSnapshot(local,[remote(matching,"matching"),remote(other,"other")]);
-    expect(merged.sources[0].weeklySinceReset?.totals.tokens.output).toBe(300);
-    expect(merged.sources[0].today.tokens.output).toBe(600);
+    expect(merged.sources![0].weeklySinceReset?.totals.tokens.output).toBe(300);
+    expect(merged.sources![0].today.tokens.output).toBe(600);
   });
   it("weights throughput by generated tokens and keeps providers separate",()=>{
     const local=fixture(100),mac=fixture(300);
     mac.today.averageGenerationTokensPerSecond=30;
-    mac.sources[0].days[0].models[0].provider="gateway";
+    mac.sources![0].days[0].models[0].provider="gateway";
     const merged=mergedSnapshot(local,[remote(mac)]);
     expect(merged.today.averageGenerationTokensPerSecond).toBe(20);
-    expect(merged.sources[0].days[0].models).toHaveLength(2);
+    expect(merged.sources![0].days[0].models).toHaveLength(2);
     mac.today.tokenCosts=undefined;
     expect(mergedSnapshot(local,[remote(mac)]).today.tokenCosts).toBeUndefined();
+  });
+});
+
+describe("legacy and local statistics calendars", () => {
+  it("recovers older single-provider snapshots without sources", () => {
+    const local = fixture(100), previous = fixture(220);
+    delete previous.sources;
+    const merged = mergedSnapshot(local, [remote(previous)]);
+    expect(merged.sources?.[0].today.tokens.output).toBe(320);
+    expect(merged.sources?.[0].days[0].tokens.output).toBe(320);
+  });
+  it("only considers the newest copy from a device and matches local dates", () => {
+    const local = fixture(100), previous = fixture(220, 2), newest = fixture(330, 3);
+    local.timezone = previous.timezone = "Asia/Shanghai";
+    expect(mergedSnapshot(local, [remote(previous, "MAC")]).today.tokens.output).toBe(320);
+    expect(mergedSnapshot(local, [remote(previous, "MAC"), remote(newest, "mac")]).today.tokens.output).toBe(100);
+    newest.timezone = "Asia/Shanghai";
+    expect(mergedSnapshot(local, [remote(previous, "MAC"), remote(newest, "mac")]).today.tokens.output).toBe(430);
   });
 });

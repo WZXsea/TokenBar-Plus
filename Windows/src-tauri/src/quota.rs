@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+mod weekly_days;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
@@ -20,8 +22,33 @@ pub struct Quota {
     pub error: Option<String>,
     #[serde(default)]
     pub available_reset_credits: Option<i64>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub reset_credits: Option<ResetCredits>,
+    #[serde(default)]
+    pub weekly_day_segments: Vec<weekly_days::DaySegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) weekly_day_tracking: Option<weekly_days::Tracking>,
 }
 pub type Quotas = BTreeMap<String, Quota>;
+pub const PROVIDERS: [&str; 4] = ["codex", "claude", "grok", "antigravity"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCredit {
+    pub status: String,
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCredits {
+    pub available_count: i64,
+    pub next_expires_at_ms: Option<i64>,
+    pub credits: Vec<ResetCredit>,
+    pub server_available_count: Option<i64>,
+}
 
 fn number(value: &Value) -> Option<f64> {
     value
@@ -34,6 +61,25 @@ fn date(value: &Value) -> Option<i64> {
         .ok()
         .map(|v| v.timestamp_millis())
 }
+fn field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .filter_map(|key| value.get(key))
+        .find(|value| !value.is_null())
+}
+
+fn plan_text(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let text: String = text
+        .split(|character: char| character.is_whitespace() || character.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
 fn codex_window(value: &Value) -> Option<Window> {
     Some(Window {
         used_percent: number(
@@ -45,31 +91,54 @@ fn codex_window(value: &Value) -> Option<Window> {
         window_minutes: value
             .get("windowDurationMins")
             .or_else(|| value.get("windowDurationMinutes"))
+            .or_else(|| value.get("window_duration_mins"))
             .or_else(|| value.get("window_minutes"))
             .and_then(number)
+            .or_else(|| number(&value["limit_window_seconds"]).map(|seconds| seconds / 60.0))
             .map(|v| v as i64),
         resets_at_ms: value
             .get("resetsAt")
             .or_else(|| value.get("resets_at"))
+            .or_else(|| value.get("reset_at"))
             .and_then(number)
             .map(|v| (v * 1000.0) as i64),
     })
 }
 pub fn parse_codex(result: &Value) -> Result<Quota, String> {
-    let limits = result
-        .get("rateLimitsByLimitId")
+    let limits = field(result, &["rateLimitsByLimitId", "rate_limits_by_limit_id"])
         .and_then(|v| v.get("codex"))
-        .or_else(|| result.get("rateLimits"))
+        .or_else(|| field(result, &["rateLimits", "rate_limit", "rate_limits"]))
         .ok_or("Codex 未返回额度。")?;
+    let updated_at_ms = chrono::Utc::now().timestamp_millis();
+    let credits_value = field(
+        result,
+        &["rateLimitResetCredits", "rate_limit_reset_credits"],
+    );
+    let reset_credits =
+        credits_value.and_then(|value| parse_reset_credits(value, updated_at_ms, true));
     let mut quota = Quota {
-        updated_at_ms: chrono::Utc::now().timestamp_millis(),
-        available_reset_credits: result["rateLimitResetCredits"]["availableCount"]
-            .as_i64()
-            .filter(|v| *v >= 0),
+        updated_at_ms,
+        available_reset_credits: reset_credits
+            .as_ref()
+            .map(|credits| credits.available_count)
+            .or_else(|| credits_value.and_then(reset_count)),
+        reset_credits,
+        plan_type: [
+            Some(limits),
+            field(result, &["rateLimits", "rate_limits"]),
+            Some(result),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| field(value, &["planType", "plan_type"]))
+        .find_map(plan_text),
         ..Default::default()
     };
-    for (key, fallback_weekly) in [("primary", false), ("secondary", true)] {
-        if let Some(window) = limits.get(key).and_then(codex_window) {
+    for (keys, fallback_weekly) in [
+        (["primary", "primary_window"], false),
+        (["secondary", "secondary_window"], true),
+    ] {
+        if let Some(window) = field(limits, &keys).and_then(codex_window) {
             let weekly = match window.window_minutes {
                 Some(10080) => true,
                 Some(300) => false,
@@ -86,6 +155,51 @@ pub fn parse_codex(result: &Value) -> Result<Quota, String> {
         return Err("当前 Codex 账户未提供额度窗口。".into());
     }
     Ok(quota)
+}
+
+fn reset_count(value: &Value) -> Option<i64> {
+    field(value, &["availableCount", "available_count"])?
+        .as_i64()
+        .filter(|&count| count >= 0)
+}
+
+fn parse_reset_credits(value: &Value, now: i64, summary: bool) -> Option<ResetCredits> {
+    let server_available_count = reset_count(value)?;
+    let credits = value
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .map(|record| {
+            let status = plan_text(record.get("status")?)?;
+            let expires_at_ms = match field(record, &["expiresAt", "expires_at"]) {
+                Some(expiration) => Some(
+                    expiration
+                        .as_i64()
+                        .and_then(|seconds| seconds.checked_mul(1000))
+                        .or_else(|| date(expiration))?,
+                ),
+                None => None,
+            };
+            Some(ResetCredit {
+                status,
+                expires_at_ms,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let available = credits.iter().filter(|credit| {
+        credit.status == "available" && credit.expires_at_ms.is_none_or(|end| end > now)
+    });
+    Some(ResetCredits {
+        // The app-server list can be capped independently from its available count.
+        available_count: if summary {
+            server_available_count
+        } else {
+            available.clone().count() as i64
+        },
+        next_expires_at_ms: available.filter_map(|credit| credit.expires_at_ms).min(),
+        credits,
+        server_available_count: Some(server_available_count),
+    })
 }
 
 pub fn codex_binary(settings: &Settings) -> Option<PathBuf> {
@@ -125,7 +239,7 @@ pub fn codex_binary(settings: &Settings) -> Option<PathBuf> {
     None
 }
 
-async fn codex(settings: &Settings) -> Result<Quota, String> {
+async fn codex_limits(settings: &Settings) -> Result<Quota, String> {
     let path = codex_binary(settings).ok_or("未找到 Codex；可在设置中指定 codex.exe。")?;
     let mut command = process::command(&path, settings);
     command
@@ -148,6 +262,9 @@ async fn codex(settings: &Settings) -> Result<Quota, String> {
             let Ok(value) = serde_json::from_str::<Value>(&line) else { continue; };
             let id = value["id"].as_i64();
             if (id == Some(1) || id == Some(2)) && value.get("error").is_some() {
+                if id == Some(2) {
+                    if let Some(quota) = codex_error_quota(&value["error"]) { return Ok(quota); }
+                }
                 return Err("Codex 额度查询失败，请确认已登录并稍后重试。".into());
             }
             if id == Some(1) && !initialized {
@@ -161,6 +278,86 @@ async fn codex(settings: &Settings) -> Result<Quota, String> {
     let _ = child.kill().await;
     let _ = child.wait().await;
     result
+}
+
+fn codex_error_quota(error: &Value) -> Option<Quota> {
+    let (_, suffix) = error.get("message")?.as_str()?.split_once("body=")?;
+    let body = &suffix[suffix.find('{')?..];
+    let decoded = serde_json::Deserializer::from_str(body)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    parse_codex(&decoded).ok()
+}
+
+async fn codex_reset_credits(settings: &Settings) -> Option<ResetCredits> {
+    let json = tokio::fs::File::open(settings.root("codex").join("auth.json"))
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    json.take(256 * 1024).read_to_end(&mut bytes).await.ok()?;
+    let auth: Value = serde_json::from_slice(&bytes).ok()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let last_refresh = field(&auth, &["last_refresh", "lastRefresh"]).and_then(date)?;
+    if !(now - 8 * 86_400_000..=now + 300_000).contains(&last_refresh) {
+        return None;
+    }
+    let tokens = auth.get("tokens")?;
+    field(tokens, &["refresh_token", "refreshToken"])?
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let token = field(tokens, &["access_token", "accessToken"])?
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    // Keep the OAuth credential confined to the official ChatGPT endpoint.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let mut request = client
+        .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
+        .bearer_auth(token)
+        .header("User-Agent", "TokenBar")
+        .header("Accept", "application/json")
+        .header("OpenAI-Beta", "codex-1")
+        .header("originator", "Codex Desktop");
+    if let Some(account_id) = field(tokens, &["account_id", "accountId"])
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        request = request.header("ChatGPT-Account-ID", account_id);
+    }
+    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 512 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_reset_credits(
+        &serde_json::from_slice(&body).ok()?,
+        chrono::Utc::now().timestamp_millis(),
+        false,
+    )
+}
+
+async fn codex(settings: &Settings) -> Result<Quota, String> {
+    let mut quota = codex_limits(settings).await?;
+    if quota.reset_credits.is_none() {
+        if let Some(credits) = codex_reset_credits(settings).await {
+            quota
+                .available_reset_credits
+                .get_or_insert(credits.available_count);
+            quota.reset_credits = Some(credits);
+        }
+    }
+    Ok(quota)
 }
 
 async fn claude(settings: &Settings) -> Result<Quota, String> {
@@ -191,7 +388,15 @@ async fn claude(settings: &Settings) -> Result<Quota, String> {
         ));
     }
     let payload: Value = response.json().await.map_err(|_| "Claude 额度响应无效。")?;
-    parse_claude(&payload)
+    let mut quota = parse_claude(&payload)?;
+    if quota.plan_type.is_none() {
+        quota.plan_type = field(
+            &credentials["claudeAiOauth"],
+            &["subscriptionType", "subscription_type"],
+        )
+        .and_then(plan_text);
+    }
+    Ok(quota)
 }
 fn parse_claude(payload: &Value) -> Result<Quota, String> {
     let window = |key: &str, minutes| {
@@ -206,8 +411,9 @@ fn parse_claude(payload: &Value) -> Result<Quota, String> {
         session: window("five_hour", 300),
         weekly: window("seven_day", 10080),
         updated_at_ms: chrono::Utc::now().timestamp_millis(),
-        error: None,
-        available_reset_credits: None,
+        plan_type: field(payload, &["plan_type", "planType", "subscription_type"])
+            .and_then(plan_text),
+        ..Default::default()
     };
     if quota.session.is_none() && quota.weekly.is_none() {
         return Err("Claude 未返回额度窗口。".into());
@@ -267,8 +473,7 @@ fn parse_grok(record: &Value) -> Result<Quota, String> {
             resets_at_ms: end,
         }),
         updated_at_ms: date(&record["ts"]).unwrap_or(0),
-        error: None,
-        available_reset_credits: None,
+        ..Default::default()
     })
 }
 
@@ -360,8 +565,8 @@ fn parse_antigravity(payload: &Value) -> Result<Quota, String> {
         session: window("5h", 300),
         weekly: window("weekly", 10080),
         updated_at_ms: chrono::Utc::now().timestamp_millis(),
-        error: None,
-        available_reset_credits: None,
+        plan_type: plan_text(&payload["userStatus"]["userTier"]["name"]),
+        ..Default::default()
     };
     if quota.session.is_none() && quota.weekly.is_none() {
         return Err("Antigravity 未返回额度窗口。".into());
@@ -401,17 +606,22 @@ async fn antigravity(_settings: &Settings) -> Result<Quota, String> {
     let port = extract_http_port(&server_log)
         .ok_or("Antigravity 本地服务未运行，请打开 Antigravity 以刷新额度。")?;
 
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
-        .map_err(|_| "无法初始化额度请求。")?
-        .post(format!(
-            "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-        ))
-        .header("Content-Type", "application/json")
-        .header("x-codeium-csrf-token", token)
-        .body("{}")
+        .map_err(|_| "无法初始化额度请求。")?;
+    let request = |method| {
+        client
+            .post(format!(
+                "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
+            ))
+            .header("Content-Type", "application/json")
+            .header("x-codeium-csrf-token", &token)
+            .body("{}")
+    };
+    let response = request("RetrieveUserQuotaSummary")
         .send()
         .await
         .map_err(|_| "Antigravity 本地服务未运行，请打开 Antigravity 以刷新额度。")?;
@@ -422,51 +632,57 @@ async fn antigravity(_settings: &Settings) -> Result<Quota, String> {
             response.status().as_u16()
         ));
     }
-    let payload: Value = response.json().await.map_err(|_| "Antigravity 额度响应无效。")?;
-    parse_antigravity(&payload)
-}
-
-pub async fn fetch(settings: &Settings, previous: &Quotas) -> Quotas {
-    let (codex, claude, grok, antigravity) = tokio::join!(
-        codex(settings),
-        async {
-            if settings.show_claude {
-                claude(settings).await
-            } else {
-                Err("已隐藏".into())
-            }
-        },
-        async {
-            if settings.show_grok {
-                grok(settings).await
-            } else {
-                Err("已隐藏".into())
-            }
-        },
-        async {
-            if settings.show_antigravity {
-                antigravity(settings).await
-            } else {
-                Err("已隐藏".into())
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| "Antigravity 额度响应无效。")?;
+    let mut quota = parse_antigravity(&payload)?;
+    if quota.plan_type.is_none() {
+        if let Ok(response) = request("GetUserStatus")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if response.status().is_success() {
+                if let Ok(status) = response.json::<Value>().await {
+                    quota.plan_type = plan_text(&status["userStatus"]["userTier"]["name"]);
+                }
             }
         }
-    );
-    [
-        ("codex", codex),
-        ("claude", claude),
-        ("grok", grok),
-        ("antigravity", antigravity),
-    ]
-    .into_iter()
-    .map(|(name, result)| {
-        let value = result.unwrap_or_else(|error| {
-            let mut old = previous.get(name).cloned().unwrap_or_default();
+    }
+    Ok(quota)
+}
+
+pub async fn fetch_platform(
+    platform: &str,
+    settings: &Settings,
+    previous: Option<&Quota>,
+) -> Quota {
+    let result = if !settings.shows(platform) {
+        Err("已隐藏".into())
+    } else {
+        match platform {
+            "codex" => codex(settings).await,
+            "claude" => claude(settings).await,
+            "grok" => grok(settings).await,
+            "antigravity" => antigravity(settings).await,
+            _ => Err("此来源未提供额度查询。".into()),
+        }
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let zone = settings.statistics_time_zone;
+    match result {
+        Ok(mut quota) => {
+            weekly_days::record(&mut quota, previous, zone, now);
+            quota
+        }
+        Err(error) => {
+            let mut old = previous.cloned().unwrap_or_default();
             old.error = Some(error);
+            weekly_days::discard_stale(&mut old, zone, now);
             old
-        });
-        (name.to_string(), value)
-    })
-    .collect()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -482,6 +698,54 @@ mod tests {
         let quota = parse_codex(&value).unwrap();
         assert_eq!(quota.weekly.unwrap().resets_at_ms, Some(1000000));
         assert_eq!(quota.session.unwrap().used_percent, 30.0);
+    }
+
+    #[test]
+    fn codex_uses_explicit_plan_and_preserves_the_server_count_when_rows_are_capped() {
+        let value = json!({
+            "rateLimitsByLimitId": {"codex": {"planType": "plus", "primary": {"usedPercent": 25}}},
+            "rateLimitResetCredits": {"availableCount": 4,
+                "credits": [{"status": "available", "expiresAt": 4_000_000_000_i64}]}
+        });
+        let quota = parse_codex(&value).unwrap();
+        assert_eq!(quota.plan_type.as_deref(), Some("plus"));
+        assert_eq!(quota.available_reset_credits, Some(4));
+        let credits = quota.reset_credits.unwrap();
+        assert_eq!(credits.available_count, 4);
+        assert_eq!(credits.next_expires_at_ms, Some(4_000_000_000_000));
+        assert_eq!(credits.credits.len(), 1);
+
+        let value = json!({ "rateLimits": {"primary": {"usedPercent": 25}},
+            "rateLimitResetCredits": {"availableCount": 0, "credits": null} });
+        let quota = parse_codex(&value).unwrap();
+        assert_eq!(quota.available_reset_credits, Some(0));
+        assert!(quota.reset_credits.is_none() && quota.plan_type.is_none());
+    }
+
+    #[test]
+    fn codex_can_recover_the_reported_plan_from_a_usage_error_body() {
+        let error = json!({"message": "decode error; body={\"plan_type\":\"pro\",\"rate_limit\":{\"primary_window\":{\"used_percent\":35,\"limit_window_seconds\":604800}}} trailing text"});
+        let quota = codex_error_quota(&error).unwrap();
+        assert_eq!(quota.plan_type.as_deref(), Some("pro"));
+        assert_eq!(quota.weekly.unwrap().used_percent, 35.0);
+    }
+
+    #[test]
+    fn reset_detail_uses_only_unexpired_available_records() {
+        let value = json!({"available_count": 2, "credits": [
+            {"status": "available", "expires_at": "2027-01-03T00:00:00Z"},
+            {"status": "available", "expires_at": "2027-01-01T00:00:00Z"},
+            {"status": "used", "expires_at": null}
+        ]});
+        let now = date(&json!("2027-01-02T00:00:00Z")).unwrap();
+        let result = parse_reset_credits(&value, now, false).unwrap();
+        assert_eq!(result.available_count, 1);
+        assert_eq!(
+            result.next_expires_at_ms,
+            date(&json!("2027-01-03T00:00:00Z"))
+        );
+        assert_eq!(result.server_available_count, Some(2));
+        assert_eq!(result.credits.len(), 3);
     }
     #[test]
     fn missing_quota_is_not_zero_usage() {
@@ -547,7 +811,10 @@ mod tests {
     #[test]
     fn extract_csrf_and_port_from_logs() {
         let main_log = "foo\nSpawning: language_server.exe --csrf_token 3c259d60-d82b-4c44-a723-931c481aef50 --app_data_dir\nbar";
-        assert_eq!(extract_csrf_token(main_log), Some("3c259d60-d82b-4c44-a723-931c481aef50".into()));
+        assert_eq!(
+            extract_csrf_token(main_log),
+            Some("3c259d60-d82b-4c44-a723-931c481aef50".into())
+        );
 
         let server_log = "I0911 23:42:31.653621 1 server.go:607] Language server listening on random port at 52960 for HTTP\n";
         assert_eq!(extract_http_port(server_log), Some(52960));

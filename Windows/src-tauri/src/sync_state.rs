@@ -129,17 +129,21 @@ fn save(dir: &Path, cache: &Cache) -> Result<(), String> {
     }
     result.map_err(|_| "无法保存同步缓存，下次会重新完整同步。".into())
 }
-fn visible(records: Vec<RemoteSnapshot>) -> Vec<Remote> {
-    records
+fn visible(records: Vec<RemoteSnapshot>, settings: &Settings) -> Vec<Remote> {
+    let timezone = settings.statistics_time_zone.snapshot_name();
+    let decoded = records
         .into_iter()
         .filter_map(|row| {
             let snapshot: ActivitySnapshot = serde_json::from_value(row.snapshot).ok()?;
-            (snapshot.schema_version > 0 && snapshot.timezone == "UTC").then(|| Remote {
+            Some(Remote {
                 device_id: row.device.id.to_string(),
                 device_name: row.device.name,
                 snapshot,
             })
-        })
+        });
+    crate::sync::latest_by_device(decoded)
+        .into_values()
+        .filter(|row| row.snapshot.schema_version > 0 && row.snapshot.timezone == timezone)
         .collect()
 }
 pub fn cached_remotes(dir: &Path, settings: &Settings) -> Vec<Remote> {
@@ -156,7 +160,7 @@ pub fn cached_remotes(dir: &Path, settings: &Settings) -> Vec<Remote> {
         return vec![];
     };
     let fingerprint = format!("{:x}", Sha256::digest(&token));
-    visible(load(dir, &endpoint.state_key(), &local, &fingerprint).records())
+    visible(load(dir, &endpoint.state_key(), &local, &fingerprint).records(), settings)
 }
 
 pub fn round(
@@ -295,7 +299,7 @@ pub fn round(
         cache.download = DownloadState::default();
         Ok(())
     })();
-    let remotes = visible(cache.records());
+    let remotes = visible(cache.records(), settings);
     let mut messages = vec![
         match &upload {
             Some(Ok(())) => "上传成功".into(),

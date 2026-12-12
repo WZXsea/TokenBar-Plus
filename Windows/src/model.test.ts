@@ -104,7 +104,7 @@ describe("macOS menu presentation", () => {
       {model:"gpt-5.6-sol", reasoningEffort:"medium", isSubagent:true},
       {model:"gpt-6-astra", reasoningEffort:"high"}
     ]} as Request;
-    const expected = ["gpt-6-astra · effort: high / xhigh", "gpt-5.6-sol · effort: medium"];
+    const expected = ["gpt-6-astra · 推理强度 high / xhigh", "gpt-5.6-sol · 推理强度 medium"];
     expect(requestModelDetails(turn)).toEqual(expected);
     expect(sessionModelDetails({requests:[turn],models:["gpt-6-astra","gpt-5.6-sol"]} as Session)).toEqual(expected);
   });
@@ -112,9 +112,9 @@ describe("macOS menu presentation", () => {
     const turn = {model:"gpt-6-astra", contributions:[
       {model:"gpt-6-astra",reasoningEffort:"none"}, {model:"gpt-6-astra"}
     ]} as Request;
-    expect(requestModelDetails(turn)).toEqual(["gpt-6-astra · effort: none / 未记录"]);
+    expect(requestModelDetails(turn)).toEqual(["gpt-6-astra · 推理强度 none / 未记录"]);
     expect(sessionModelDetails({models:["gpt-5.6-sol"],requests:[]} as unknown as Session))
-      .toEqual(["gpt-5.6-sol · effort: 未记录"]);
+      .toEqual(["gpt-5.6-sol · 推理强度 未记录"]);
   });
   it("formats model lists with generation speed when model durations are present", () => {
     const turn = {
@@ -124,11 +124,11 @@ describe("macOS menu presentation", () => {
       tokens: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, reasoning: 200 }
     } as Request;
     expect(sessionModelDetails({ requests: [turn], models: ["gemini-3.8-flash"] } as Session))
-      .toEqual(["gemini-3.8-flash · effort: 未记录 · 100.0 tok/s"]);
+      .toEqual(["gemini-3.8-flash · 推理强度 未记录 · 100.0 tok/s"]);
     expect(sessionModelDetails({ requests: [turn], models: ["gemini-3.8-flash"] } as Session, false))
-      .toEqual(["gemini-3.8-flash · effort: 未记录"]);
+      .toEqual(["gemini-3.8-flash · 推理强度 未记录"]);
     expect(requestModelDetails(turn))
-      .toEqual(["gemini-3.8-flash · effort: 未记录"]);
+      .toEqual(["gemini-3.8-flash · 推理强度 未记录"]);
     expect(sessionThroughput({ requests: [turn] } as Session)).toBe(100);
     expect(formatTPS(100)).toBe("100.0 tok/s");
     expect(formatTPS(1500)).toBe("1.5K tok/s");
@@ -215,9 +215,9 @@ describe("macOS menu presentation", () => {
     expect(weeklyPacing({...window,usedPercent:-10},0)).toMatchObject({actual:0,delta:0});
   });
   it("uses the unrounded one percentage point threshold", () => {
-    for (const delta of [-0.99,-0.5,0,0.5,0.99]) expect(quotaPaceComparison(delta)).toEqual({text:"on pace",className:""});
-    expect(quotaPaceComparison(1)).toEqual({text:"1pp over",className:"over-pace"});
-    expect(quotaPaceComparison(-1.5)).toEqual({text:"2pp under",className:"under-pace"});
+    for (const delta of [-0.99,-0.5,0,0.5,0.99]) expect(quotaPaceComparison(delta)).toEqual({text:"接近基准",className:""});
+    expect(quotaPaceComparison(1)).toEqual({text:"高出 1 个百分点",className:"over-pace"});
+    expect(quotaPaceComparison(-1.5)).toEqual({text:"低于 2 个百分点",className:"under-pace"});
   });
 });
 
@@ -232,20 +232,35 @@ describe("multi-device statistics", () => {
   it("sums devices without changing the local snapshot or colliding session IDs", () => {
     const local = fixture("2026-09-05", 100);
     const result = mergedSnapshot(local, [{ deviceId: "remote", deviceName: "Mac", snapshot: fixture("2026-09-05", 200) }]);
-    expect(result.sources[0].today.tokens.output).toBe(300);
-    expect(local.sources[0].today.tokens.output).toBe(100);
+    expect(result.sources![0].today.tokens.output).toBe(300);
+    expect(local.sources![0].today.tokens.output).toBe(100);
     expect(new Set(result.sessions.map(sessionKey)).size).toBe(2);
-    expect(result.sources[0].today.averageGenerationTokensPerSecond).toBeUndefined();
+    expect(result.sources![0].today.averageGenerationTokensPerSecond).toBeUndefined();
   });
   it("does not add an old device's Today into the current UTC day", () => {
     const local = fixture("2026-09-05", 100);
     const result = mergedSnapshot(local, [{ deviceId: "remote", deviceName: "Mac", snapshot: fixture("2026-09-04", 200) }]);
-    expect(result.sources[0].today.tokens.output).toBe(100);
-    expect(result.sources[0].days[0].tokens.output).toBe(100);
+    expect(result.sources![0].today.tokens.output).toBe(100);
+    expect(result.sources![0].days[0].tokens.output).toBe(100);
   });
   it("rejects incompatible calendars and schemas", () => {
     const local = fixture("2026-09-05", 100);
     const remote = { ...fixture("2026-09-05", 200), timezone: "Asia/Taipei" };
     expect(mergedSnapshot(local, [{ deviceId: "other", deviceName: "Other", snapshot: remote }]).sessions).toHaveLength(1);
+  });
+});
+
+describe("calendar-specific pricing and pacing", () => {
+  it("keeps the provider-reported zero on its local statistics day", () => {
+    const totals = { tokens: { ...zeroTokens(), output: 100 }, costUsd: 0, requestCount: 1, sessionCount: 1 };
+    const session = { requests: [{ endedAtMs: Date.parse("2026-09-05T16:10:00Z"), costSource: "providerReported" }] } as Session;
+    expect(todayCost(totals, [session], "2026-09-06", "Asia/Shanghai")).toBe("~$0.00");
+    expect(todayCost(totals, [session], "2026-09-06", "UTC")).toBe("—");
+  });
+  it("uses UTC workday boundaries when the dashboard is configured for UTC", () => {
+    const start = Date.UTC(2026, 8, 7);
+    const window = { usedPercent: 36, windowMinutes: 10080, resetsAtMs: start + 7 * 86_400_000 };
+    const result = weeklyPacing(window, Date.UTC(2026, 8, 8, 12), true, "utc");
+    expect(result).toMatchObject({ day: 2, segments: 5, expected: 30, actual: 36, delta: 6 });
   });
 });

@@ -41,11 +41,17 @@ pub fn with_panel(app: &tauri::AppHandle, ready: impl FnOnce(WebviewWindow) + Se
                     window
                 }
                 Ok(Err(error)) => {
-                    diagnostics::record("panel-recreation-failed", json!({"error":error.chars().take(1024).collect::<String>()}));
+                    diagnostics::record(
+                        "panel-recreation-failed",
+                        json!({"error":error.chars().take(1024).collect::<String>()}),
+                    );
                     return;
                 }
                 Err(error) => {
-                    diagnostics::record("panel-recreation-worker-failed", json!({"error":error.to_string().chars().take(1024).collect::<String>()}));
+                    diagnostics::record(
+                        "panel-recreation-worker-failed",
+                        json!({"error":error.to_string().chars().take(1024).collect::<String>()}),
+                    );
                     return;
                 }
             }
@@ -60,19 +66,35 @@ pub fn with_panel(app: &tauri::AppHandle, ready: impl FnOnce(WebviewWindow) + Se
 }
 
 pub fn quit(app: &tauri::AppHandle) {
-    if let Some(state) = app.try_state::<Arc<AppState>>() {
-        state.exiting.store(true, Ordering::Release);
-        // Stop the Explorer child surface before cleaning up the Tauri
-        // resources. Explicit Quit is allowed to discard an in-flight refresh.
-        state.taskbar.stop();
+    let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
+        return;
+    };
+    if state.exiting.swap(true, Ordering::AcqRel) {
+        return;
     }
     diagnostics::record("quit-selected", json!({}));
-    // Tauri documents this cleanup-before-exit sequence for cases where the
-    // event loop cannot finish WebView2 teardown. The OS releases the
-    // single-instance mutex when this process exits.
-    app.cleanup_before_exit();
-    diagnostics::record("exit", json!({}));
-    std::process::exit(0);
+    state.taskbar.stop();
+    state.refresh.reconfigure();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Drop an in-flight serve request and close its pipes before exiting the WebView event loop.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.refresh.stopped.notified(),
+        )
+        .await;
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                handle.cleanup_before_exit();
+                diagnostics::record("exit", json!({}));
+                std::process::exit(0);
+            })
+            .is_err()
+        {
+            app.exit(0);
+        }
+    });
 }
 
 pub fn recover_panel(app: &tauri::AppHandle) {

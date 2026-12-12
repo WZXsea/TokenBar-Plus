@@ -1,6 +1,18 @@
 import { generationSample } from "./performance";
+import { snapshotSources } from "./merge";
 
-export type Platform = "codex" | "claude" | "grok" | "antigravity";
+export const platformNames = {
+  codex: "Codex", claude: "Claude Code", grok: "Grok Build", antigravity: "Antigravity",
+  zcode: "ZCode", workbuddy: "WorkBuddy",
+} as const;
+export type Platform = keyof typeof platformNames;
+export const platformList = Object.keys(platformNames) as Platform[];
+export const platformSettings = {
+  claude: "showClaude", grok: "showGrok", antigravity: "showAntigravity", zcode: "showZcode", workbuddy: "showWorkbuddy",
+} as const;
+export function enabledPlatforms(settings?: Settings): Platform[] {
+  return platformList.filter(platform => platform === "codex" || settings?.[platformSettings[platform]]);
+}
 export interface Tokens { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number }
 export interface GenerationMetrics { generatedTokens: number; durationMs: number }
 export interface Totals {
@@ -31,13 +43,36 @@ export interface Source { platform: string; today: Totals; rangeTotals?: Totals;
 export interface MemoryPhase { total: number; input: number; cachedInput: number; cacheWriteInput: number; output: number; reasoningOutput: number }
 export interface Snapshot {
   schemaVersion: number; generatedAtMs: number; timezone: string;
-  today: Totals; days: Day[]; sessions: Session[]; sources: Source[];
+  today: Totals; days: Day[]; sessions: Session[]; sources?: Source[];
   rangeTotals?: Totals; weeklySinceReset?: Source["weeklySinceReset"];
   memoryUsage?: { observationCount: number; rangeTotals: { phase1: MemoryPhase; phase2: MemoryPhase }; lastMemoryReceivedAtMs?: number };
   pricingCatalog?: {source:string;updatedAtMs?:number;modelCount:number;status:string};
+  pricingModels?: Array<{ platform: string; modelID: string }>;
 }
-export interface QuotaWindow { usedPercent: number; windowMinutes?: number; resetsAtMs?: number }
-export interface Quota { session?: QuotaWindow; weekly?: QuotaWindow; updatedAtMs: number; error?: string; availableResetCredits?: number }
+export interface QuotaWindow { usedPercent: number; usageKnown?: boolean; windowMinutes?: number | null; resetsAtMs?: number | null }
+export interface Quota {
+  session?: QuotaWindow | null; weekly?: QuotaWindow | null; updatedAtMs: number; error?: string | null;
+  availableResetCredits?: number | null; planType?: string | null;
+  weeklyDaySegments?: Array<{ date: string; usedPercent: number }>;
+  resetCredits?: { availableCount: number; nextExpiresAtMs?: number | null; credits: Array<{ status: string; expiresAtMs?: number | null }>; serverAvailableCount?: number | null } | null;
+}
+export const sectionNames = {
+  speed: "生成速度", credits: "WorkBuddy 积分", quota: "账户额度", today: "今日用量",
+  weekly: "本周重置以来", history: "使用记录", recent: "最近会话", memory: "Codex 记忆用量",
+} as const;
+export type DashboardSection = keyof typeof sectionNames;
+export const defaultSections = Object.keys(sectionNames) as DashboardSection[];
+export type TaskbarMetric = "todayTokens" | "weeklyRemaining" | "sessionRemaining" | "speed" | "todayCost" | "credits" | "hidden";
+export type StatisticsTimeZone = "utc" | "local";
+export type PriceTier = "any" | "standard" | "fast";
+export type PriceRates = Record<"inputPerMillion" | "cachedInputPerMillion" | "cacheWritePerMillion" | "outputPerMillion", number>;
+export interface PriceRule extends PriceRates {
+  id: string; platform: Exclude<Platform, "workbuddy">; modelID: string; serviceTier?: PriceTier | null; enabled?: boolean | null;
+}
+export const taskbarMetrics: Array<[TaskbarMetric, string]> = [
+  ["todayTokens", "今日 Token"], ["weeklyRemaining", "本周剩余额度"], ["sessionRemaining", "当前窗口剩余额度"],
+  ["speed", "最近生成速率"], ["todayCost", "今日费用"], ["credits", "剩余积分"], ["hidden", "隐藏"],
+];
 export interface Settings {
   refreshSeconds: number; recentLimit: number; theme: string; showClaude: boolean; showGrok: boolean; showAntigravity: boolean;
   autostart: boolean; codexHome: string; claudeHome: string; grokHome: string; antigravityHome: string; codexBinary: string; memoryEnabled: boolean;
@@ -45,11 +80,26 @@ export interface Settings {
   syncAllDevices: boolean;
   taskbarEnabled: boolean; taskbarPlatform: string; taskbarPosition: string;
   usesWeekdayWeeklyPacing: boolean;
+  showZcode?: boolean; showWorkbuddy?: boolean; zcodeHome?: string; workbuddyHome?: string;
+  statisticsTimeZone?: StatisticsTimeZone;
+  taskbarTop?: TaskbarMetric; taskbarBottom?: TaskbarMetric; taskbarSparkline?: boolean; taskbarRotateModels?: boolean;
+  customPricing?: PriceRule[];
+  quotaPointer?: "swallow" | "nib"; quotaPointerPosition?: "orbit" | "center"; quotaLineStyle?: "thin" | "thick";
+  accentColor?: string; sections?: DashboardSection[]; checkForUpdates?: boolean;
 }
+export interface SpeedPoint {
+  endedAtMs: number; model: string; tokensPerSecond: number; isSubagent: boolean;
+  timeToFirstTokenMs?: number | null; outputTokens: number; durationMs: number;
+}
+export interface SpeedSeries { latest: SpeedPoint | null; averageTokensPerSecond: number | null; points: SpeedPoint[] }
+export type SpeedScope = "main" | "subagents" | "all";
+export interface SpeedReport extends Record<SpeedScope, SpeedSeries> { todayTokensPerSecond: number | null }
 export interface Dashboard {
   settings: Settings; snapshot?: Snapshot; quotas: Partial<Record<Platform, Quota>>;
   refreshing: boolean; error?: string; memoryStatus: string;
   remoteSnapshots: Remote[]; syncStatus: string;
+  speeds?: Partial<Record<Platform, SpeedReport>>;
+  update?: { tag: string; notes: string; assetName: string } | null; updateStatus?: string;
 }
 export interface Remote { deviceId: string; deviceName: string; snapshot: Snapshot }
 export const zeroTokens = (): Tokens => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 });
@@ -64,7 +114,7 @@ export function compact(value: number): string {
   return Math.round(value).toLocaleString();
 }
 export function remainingPercent(window: QuotaWindow): number { return Math.max(0, Math.min(100, 100 - window.usedPercent)); }
-export function weeklyPacing(window: QuotaWindow, measuredAt: number, weekdaysOnly = false) {
+export function weeklyPacing(window: QuotaWindow, measuredAt: number, weekdaysOnly = false, timezone: StatisticsTimeZone = "local") {
   const duration = (window.windowMinutes ?? 0) * 60000;
   const end = window.resetsAtMs;
   if (!Number.isFinite(window.usedPercent) || !Number.isFinite(duration) || duration <= 0 ||
@@ -80,11 +130,13 @@ export function weeklyPacing(window: QuotaWindow, measuredAt: number, weekdaysOn
   if (weekdaysOnly) {
     let total = 0, consumed = 0, withinWorkday = false;
     const cursor = new Date(start);
-    cursor.setHours(0, 0, 0, 0);
+    if (timezone === "utc") cursor.setUTCHours(0, 0, 0, 0);
+    else cursor.setHours(0, 0, 0, 0);
     while (cursor.getTime() < end) {
-      const dayStart = cursor.getTime(), weekday = cursor.getDay();
+      const dayStart = cursor.getTime(), weekday = timezone === "utc" ? cursor.getUTCDay() : cursor.getDay();
       // Calendar days preserve local midnight boundaries across DST changes.
-      cursor.setDate(cursor.getDate() + 1);
+      if (timezone === "utc") cursor.setUTCDate(cursor.getUTCDate() + 1);
+      else cursor.setDate(cursor.getDate() + 1);
       if (weekday === 0 || weekday === 6) continue;
       const from = Math.max(start, dayStart), to = Math.min(end, cursor.getTime());
       if (from >= to) continue;
@@ -99,8 +151,8 @@ export function weeklyPacing(window: QuotaWindow, measuredAt: number, weekdaysOn
   return { day, segments, weekdaysOnly, actual, expected, delta: actual - expected };
 }
 export function quotaPaceComparison(delta: number) {
-  return Math.abs(delta) < 1 ? { text: "on pace", className: "" }
-    : { text: Math.round(Math.abs(delta)) + "pp " + (delta > 0 ? "over" : "under"),
+  return Math.abs(delta) < 1 ? { text: "接近基准", className: "" }
+    : { text: (delta > 0 ? "高出 " : "低于 ") + Math.round(Math.abs(delta)) + " 个百分点",
       className: delta > 0 ? "over-pace" : "under-pace" };
 }
 export function cachePercentage(tokens: Tokens): string {
@@ -109,10 +161,10 @@ export function cachePercentage(tokens: Tokens): string {
 }
 export function displayedBuckets(tokens: Tokens) {
   return [
-    {id:"input", label:"Input", value:tokens.input + tokens.cacheWrite},
-    {id:"output", label:"Output", value:tokens.output},
-    {id:"cache", label:"Cache", value:tokens.cacheRead},
-    {id:"reasoning", label:"Reasoning", value:tokens.reasoning},
+    {id:"input", label:"输入", value:tokens.input + tokens.cacheWrite},
+    {id:"output", label:"输出", value:tokens.output},
+    {id:"cache", label:"缓存", value:tokens.cacheRead},
+    {id:"reasoning", label:"推理", value:tokens.reasoning},
   ];
 }
 export function cost(value: number): string { return Number.isFinite(value) ? "~$" + value.toFixed(2) : "—"; }
@@ -130,15 +182,20 @@ export function sessionCost(session: Session): string {
 export function requestCost(request: Request): string {
   return menuCost(request.costUsd, request.costSource === "providerReported");
 }
-export function todayCost(totals: Totals, sessions: Session[], day: string): string {
+export function dateKey(milliseconds: number, timezone = "UTC"): string {
+  if (!Number.isFinite(milliseconds)) return "";
+  const parts = new Intl.DateTimeFormat("zh-CN", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(milliseconds);
+  return ["year", "month", "day"].map(type => parts.find(part => part.type === type)?.value).join("-");
+}
+export function todayCost(totals: Totals, sessions: Session[], day: string, timezone = "UTC"): string {
   if (totals.costUsd > 0 || tokenTotal(totals.tokens) === 0) return cost(totals.costUsd);
   const priced = sessions.some(session => session.requests.some(turn =>
     (turn.contributions?.length ? turn.contributions : [turn]).some(request =>
-      request.costSource !== "unknown" && new Date(request.endedAtMs).toISOString().slice(0, 10) === day)));
+      request.costSource !== "unknown" && dateKey(request.endedAtMs, timezone) === day)));
   return priced ? cost(totals.costUsd) : "—";
 }
 export function sourceFor(snapshot: Snapshot | undefined, platform: Platform): Source | undefined {
-  return snapshot?.sources.find(s => s.platform === platform);
+  return snapshot && snapshotSources(snapshot).find(source => source.platform === platform);
 }
 export function sessionsFor(snapshot: Snapshot | undefined, platform: Platform): Session[] {
   return (snapshot?.sessions ?? []).filter(s => s.platform === platform).sort((a, b) => b.endedAtMs - a.endedAtMs);
@@ -186,7 +243,7 @@ function describeModels(requests: Request[], fallbackModels: string[] = [], incl
   if (!models.size) models.set("unknown", { efforts: new Set(["未记录"]), tokens: 0, durationMs: 0, firstTokenMs: 0, firstTokenCount: 0 });
   const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "auto", "未记录"];
   return [...models].map(([model, entry]) => {
-    let line = (model === "unknown" ? "模型未记录" : model) + " · effort: "
+    let line = (model === "unknown" ? "模型未记录" : model) + " · 推理强度 "
       + [...entry.efforts].sort((a, b) => levels.indexOf(a) - levels.indexOf(b) || a.localeCompare(b)).join(" / ");
     if (includeTPS && entry.durationMs > 0 && entry.tokens > 0) {
       const rate = entry.tokens * 1000 / entry.durationMs;

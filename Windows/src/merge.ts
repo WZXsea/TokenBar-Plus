@@ -3,6 +3,14 @@ import type { Day, Remote, Snapshot, Source, Tokens, Totals } from "./model";
 import { generationSample } from "./performance";
 
 const latestDate = (snapshot: Snapshot) => snapshot.days.map(d => d.date).sort().at(-1);
+export function snapshotSources(snapshot: Snapshot): Source[] {
+  if (snapshot.sources?.length) return snapshot.sources;
+  if (snapshot.sessions.some(session => session.platform && session.platform !== "codex") ||
+      snapshot.days.some(day => day.models?.some(model => model.platform && model.platform !== "codex"))) return [];
+  // Early snapshots kept single-platform Codex totals at the root.
+  return [{ platform: "codex", today: snapshot.today, days: snapshot.days,
+    rangeTotals: snapshot.rangeTotals, weeklySinceReset: snapshot.weeklySinceReset }];
+}
 export function currentRemotes(local: Snapshot, remotes: Remote[]): Remote[] {
   const latest = new Map<string, Remote>();
   for (const remote of remotes) {
@@ -66,9 +74,11 @@ export function mergedSnapshot(local: Snapshot, remotes: Remote[]): Snapshot {
   if (!compatible.length) return structuredClone(local);
   const snapshots = [local, ...compatible.map(r=>r.snapshot)];
   const allowed = new Set(local.days.map(d=>d.date));
-  const sources = [...new Set(snapshots.flatMap(s=>s.sources.map(s=>s.platform)))].sort().map(platform => {
-    const candidates = snapshots.flatMap(s=>s.sources.filter(s=>s.platform === platform));
-    const target = local.sources.find(s=>s.platform === platform)?.weeklySinceReset?.startedAtMs;
+  const allSources = snapshots.flatMap(snapshotSources);
+  const localSources = snapshotSources(local);
+  const sources = [...new Set(allSources.map(source => source.platform))].sort().map(platform => {
+    const candidates = allSources.filter(source => source.platform === platform);
+    const target = localSources.find(source => source.platform === platform)?.weeklySinceReset?.startedAtMs;
     return {platform, today:sumTotals(candidates.map(s=>s.today)), days:mergeDays(candidates.flatMap(s=>s.days), allowed),
       rangeTotals:sumTotals(candidates.map(s=>rangeTotals(s, allowed))),
       weeklySinceReset:mergeWeekly(candidates.map(s=>s.weeklySinceReset), target)};

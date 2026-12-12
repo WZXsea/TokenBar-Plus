@@ -1,15 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod process;
+mod activity;
 mod diagnostics;
 mod lifecycle;
+mod process;
+mod queries;
 mod quota;
+mod refresh;
 mod settings;
+mod snapshot_worker;
+mod source_watch;
 mod sync;
 mod sync_state;
 mod taskbar;
 #[cfg(windows)]
 mod taskbar_render;
+mod updates;
+mod workbuddy;
 
 use serde::Serialize;
 use std::{
@@ -29,24 +36,36 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 use tokenbar_helper::{ActivitySnapshot, RequestDetail, RequestSummary};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dashboard {
     settings: settings::Settings,
-    snapshot: Option<ActivitySnapshot>,
+    snapshot: Option<Arc<ActivitySnapshot>>,
+    speeds: std::collections::BTreeMap<String, tokenbar_helper::speed::SpeedReport>,
+    credits: Option<Arc<workbuddy::Credits>>,
+    update: Option<updates::Update>,
+    update_status: String,
     quotas: quota::Quotas,
     refreshing: bool,
     error: Option<String>,
     memory_status: String,
-    remote_snapshots: Vec<sync::Remote>,
+    remote_snapshots: Arc<Vec<sync::Remote>>,
     sync_status: String,
 }
+impl Dashboard {
+    fn credit_balance(&self) -> Option<f64> {
+        self.credits.as_ref().map(|credits| credits.remaining)
+    }
+}
+
 struct AppState {
     dashboard: Mutex<Dashboard>,
-    refresh_lock: Mutex<()>,
-    timer_changed: Notify,
+    refresh: refresh::Scheduler,
+    history: Mutex<Option<queries::History>>,
+    update_lock: Mutex<()>,
+    publish_lock: Mutex<()>,
     receiver: Mutex<Option<tokio::process::Child>>,
     pinned: AtomicBool,
     exiting: AtomicBool,
@@ -68,19 +87,17 @@ fn show_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     let shown = window.show().is_ok();
     let _ = window.set_focus();
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
-    let _ = app.emit("panel-opened", ());
+    let _ = app.emit_to("main", "panel-opened", ());
 }
 async fn publish(app: &tauri::AppHandle, state: &AppState) {
+    let _publishing = state.publish_lock.lock().await;
     let dashboard = state.dashboard.lock().await.clone();
     state.taskbar.update(&dashboard);
     if let Some(tray) = app.tray_by_id("tokenbar") {
         let mut lines = vec!["TokenBar".to_string()];
         if let Some(snapshot) = &dashboard.snapshot {
             for source in &snapshot.sources {
-                if (source.platform == "claude" && !dashboard.settings.show_claude)
-                    || (source.platform == "grok" && !dashboard.settings.show_grok)
-                    || (source.platform == "antigravity" && !dashboard.settings.show_antigravity)
-                {
+                if !dashboard.settings.shows(&source.platform) {
                     continue;
                 }
                 let total = sync::displayed_today(&dashboard, &source.platform).unwrap_or(0);
@@ -93,15 +110,27 @@ async fn publish(app: &tauri::AppHandle, state: &AppState) {
         }
         let _ = tray.set_tooltip(Some(lines.join("\n")));
     }
-    let _ = app.emit("dashboard-updated", dashboard);
+    if let Some(panel) = app
+        .get_webview_window("main")
+        .filter(|w| w.is_visible().unwrap_or(false))
+    {
+        let _ = panel.emit_to("main", "dashboard-updated", dashboard);
+    }
 }
 
 fn toggle_panel(app: &tauri::AppHandle, platform: &str, anchor: taskbar::Rect) {
     let handle = app.clone();
     let platform = platform.to_string();
-    lifecycle::with_panel(app, move |window| toggle_existing_panel(&handle, &window, &platform, anchor));
+    lifecycle::with_panel(app, move |window| {
+        toggle_existing_panel(&handle, &window, &platform, anchor)
+    });
 }
-fn toggle_existing_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow, platform: &str, anchor: taskbar::Rect) {
+fn toggle_existing_panel(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    platform: &str,
+    anchor: taskbar::Rect,
+) {
     let state = state(app);
     let mut active = state
         .panel_platform
@@ -143,7 +172,7 @@ fn toggle_existing_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow, 
             let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
         }
     }
-    let _ = app.emit("open-platform", platform);
+    let _ = app.emit_to("main", "open-platform", platform);
     show_panel(app, window);
 }
 
@@ -161,7 +190,7 @@ fn get_active_platform(app: tauri::AppHandle) -> String {
 }
 #[tauri::command]
 fn set_active_platform(app: tauri::AppHandle, platform: String) -> Result<(), String> {
-    if !["codex", "claude", "grok", "antigravity"].contains(&platform.as_str()) {
+    if !settings::PLATFORMS.contains(&platform.as_str()) {
         return Err("平台无效。".into());
     }
     *state(&app)
@@ -209,110 +238,13 @@ async fn update_receiver(state: &AppState, settings: &settings::Settings) -> Str
     }
 }
 
-async fn refresh(app: tauri::AppHandle) {
-    let state = state(&app);
-    let Ok(_guard) = state.refresh_lock.try_lock() else {
-        return;
-    };
-    let started = std::time::Instant::now();
-    diagnostics::record("refresh-started", serde_json::json!({}));
-    let (settings, previous) = {
-        let mut dashboard = state.dashboard.lock().await;
-        dashboard.refreshing = true;
-        dashboard.error = None;
-        (dashboard.settings.clone(), dashboard.quotas.clone())
-    };
-    publish(&app, &state).await;
-    let memory_status = update_receiver(&state, &settings).await;
-    let quotas = quota::fetch(&settings, &previous).await;
-    {
-        let mut dashboard = state.dashboard.lock().await;
-        dashboard.quotas = quotas.clone();
-        dashboard.memory_status = memory_status;
-    }
-    publish(&app, &state).await;
-    let mut command = process::command(&state.helper, &settings);
-    command.args(["--days", "30", "--statistics-timezone", "utc"]);
-    let now = chrono::Utc::now().timestamp_millis();
-    for (platform, flag) in [
-        ("codex", "--weekly-reset-ms"),
-        ("claude", "--claude-weekly-reset-ms"),
-        ("grok", "--grok-weekly-reset-ms"),
-        ("antigravity", "--antigravity-weekly-reset-ms"),
-    ] {
-        if let Some(window) = quotas.get(platform).and_then(|q| q.weekly.as_ref()) {
-            if let Some(reset) = window
-                .resets_at_ms
-                .zip(window.window_minutes)
-                .filter(|(_, minutes)| *minutes == 10080)
-                .map(|(end, minutes)| end - minutes * 60000)
-                .filter(|start| *start > 0 && *start <= now && now - *start <= 8 * 86400000)
-            {
-                command.arg(flag).arg(reset.to_string());
-            }
-        }
-    }
-    let database = state.dir.join("memory-telemetry.sqlite");
-    if database.is_file() {
-        command.arg("--memory-database").arg(database);
-    }
-    let result = process::capture(command, 120).await.and_then(|bytes| {
-        let snapshot: ActivitySnapshot =
-            serde_json::from_slice(&bytes).map_err(|_| "统计数据格式无效。")?;
-        if snapshot.schema_version != tokenbar_helper::SCHEMA_VERSION || snapshot.timezone != "UTC"
-        {
-            return Err("Helper 版本或统计时区不匹配。".into());
-        }
-        Ok(snapshot)
-    });
-    let fresh_snapshot = result.as_ref().ok().cloned();
-    diagnostics::record("refresh-finished", serde_json::json!({"success":result.is_ok(),"elapsedMs":started.elapsed().as_millis()}));
-    {
-        let mut dashboard = state.dashboard.lock().await;
-        match result {
-            Ok(snapshot) => dashboard.snapshot = Some(snapshot),
-            Err(error) => dashboard.error = Some(error),
-        }
-    }
-    publish(&app, &state).await;
-    diagnostics::record("sync-decision", serde_json::json!({
-        "enabled": settings.sync_enabled,
-        "hasSnapshot": fresh_snapshot.is_some(),
-    }));
-    if settings.sync_enabled {
-            state.dashboard.lock().await.sync_status = "正在同步上传、下载记录…".into();
-            publish(&app, &state).await;
-            let directory = state.dir.clone();
-            let sync_settings = settings.clone();
-            let result = tauri::async_runtime::spawn_blocking(move || {
-                sync_state::round(&directory, &sync_settings, fresh_snapshot.as_ref())
-            })
-            .await;
-            let mut dashboard = state.dashboard.lock().await;
-            match result {
-                Ok(Ok(outcome)) => {
-                    dashboard.sync_status = outcome.status;
-                    dashboard.remote_snapshots = outcome.remotes;
-                }
-                Ok(Err(error)) => dashboard.sync_status = error,
-                Err(_) => dashboard.sync_status = "同步任务未完成。".into(),
-            }
-    }
-    state.dashboard.lock().await.refreshing = false;
-    // Quota contains percentages and timestamps only. Session content stays in memory.
-    if let Ok(bytes) = serde_json::to_vec(&quotas) {
-        let _ = tokio::fs::write(state.dir.join("quota-cache.json"), bytes).await;
-    }
-    publish(&app, &state).await;
-}
-
 #[tauri::command]
 async fn get_dashboard(app: tauri::AppHandle) -> Dashboard {
     state(&app).dashboard.lock().await.clone()
 }
 #[tauri::command]
 fn refresh_dashboard(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(refresh(app));
+    state(&app).refresh.request();
 }
 #[tauri::command]
 async fn save_settings(
@@ -322,7 +254,7 @@ async fn save_settings(
 ) -> Result<(), String> {
     settings.validate()?;
     let state = state(&app);
-    let _guard = state.refresh_lock.lock().await;
+    let _guard = state.refresh.settings_lock.lock().await;
     let old = state.dashboard.lock().await.settings.clone();
     let token_changed = sync_token.as_ref().is_some_and(|v| !v.is_empty());
     if settings.sync_enabled
@@ -331,6 +263,15 @@ async fn save_settings(
     {
         return Err("启用同步前请填写访问令牌。".into());
     }
+    let credentials_changed = old.sync_endpoint != settings.sync_endpoint
+        || token_changed
+        || old.sync_enabled != settings.sync_enabled;
+    // Serialize credential replacement with the old endpoint's final transaction.
+    let _sync = if credentials_changed {
+        Some(state.refresh.sync_lock.lock().await)
+    } else {
+        None
+    };
     let manager = app.autolaunch();
     if settings.autostart != old.autostart {
         if settings.autostart {
@@ -361,34 +302,48 @@ async fn save_settings(
     }
     {
         let mut dashboard = state.dashboard.lock().await;
-        if old.codex_home != settings.codex_home
-            || old.claude_home != settings.claude_home
-            || old.grok_home != settings.grok_home
-            || old.antigravity_home != settings.antigravity_home
-        {
+        let zone_changed = old.statistics_time_zone != settings.statistics_time_zone;
+        let roots_changed = !old.same_roots(&settings);
+        if roots_changed || zone_changed || old.custom_pricing != settings.custom_pricing {
             dashboard.snapshot = None;
-            dashboard.quotas.clear();
+            dashboard.speeds.clear();
         }
-        if !settings.sync_enabled || old.sync_endpoint != settings.sync_endpoint || token_changed {
-            dashboard.remote_snapshots.clear();
+        if roots_changed || zone_changed || old.codex_binary != settings.codex_binary {
+            dashboard.quotas.clear();
+            let _ = std::fs::remove_file(state.dir.join("quota-cache.json"));
+        }
+        if !settings.check_for_updates && old.check_for_updates {
+            dashboard.update = None;
+            dashboard.update_status.clear();
+        }
+        if !settings.sync_enabled || credentials_changed || zone_changed {
+            dashboard.remote_snapshots = Arc::default();
             dashboard.sync_status = if settings.sync_enabled {
                 "等待同步".into()
             } else {
                 "未启用".into()
             };
         }
+        let mut active = state
+            .panel_platform
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !settings.shows(&active) {
+            *active = "codex".to_string();
+        }
         dashboard.settings = settings;
+        state.refresh.reconfigure();
     }
+    drop(_sync);
     drop(_guard);
-    state.timer_changed.notify_one();
     publish(&app, &state).await;
-    tauri::async_runtime::spawn(refresh(app));
     Ok(())
 }
 
 #[tauri::command]
 async fn set_sync_scope(app: tauri::AppHandle, all_devices: bool) -> Result<(), String> {
     let state = state(&app);
+    let _guard = state.refresh.settings_lock.lock().await;
     {
         let mut dashboard = state.dashboard.lock().await;
         let mut settings = dashboard.settings.clone();
@@ -530,8 +485,36 @@ async fn open_session(
                 .open_path(workspace, None::<&str>)
                 .map_err(|_| "无法打开工作区目录。".into())
         }
+        "zcode" | "workbuddy" => open_desktop_client(&platform),
         _ => Err("请复制会话标识，在 Grok Build 中使用 --resume 恢复会话。".into()),
     }
+}
+
+fn open_desktop_client(platform: &str) -> Result<(), String> {
+    let name = match platform {
+        "workbuddy" => "WorkBuddy",
+        "zcode" => "ZCode",
+        _ => return Err("无法识别客户端。".into()),
+    };
+    // Use the application's installed binary. Never interpret a session field as a command.
+    for base in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+    {
+        for rel in [
+            format!("Programs/{name}/{name}.exe"),
+            format!("{name}/{name}.exe"),
+        ] {
+            let candidate = PathBuf::from(&base).join(rel);
+            if candidate.is_file() {
+                return std::process::Command::new(candidate)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|_| format!("无法启动 {name}。"));
+            }
+        }
+    }
+    Err(format!("未找到 {name}，请从开始菜单打开客户端。"))
 }
 
 fn find_antigravity_binary() -> Option<PathBuf> {
@@ -565,6 +548,7 @@ fn main() {
         ($($extra:path),*) => {
             tauri::generate_handler![
                 get_dashboard, refresh_dashboard, save_settings, set_pinned,
+                queries::get_year_history, queries::price_quote, queries::check_for_updates, queries::open_release,
                 request_detail, copy_text, open_session,
                 get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope
                 $(,$extra)*
@@ -573,7 +557,11 @@ fn main() {
     }
     #[cfg(all(windows, feature = "ui-test"))]
     let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
-        Box::new(command_handler![test_taskbar_click, test_lifecycle_action, test_lifecycle_status]);
+        Box::new(command_handler![
+            test_taskbar_click,
+            test_lifecycle_action,
+            test_lifecycle_status
+        ]);
     #[cfg(not(all(windows, feature = "ui-test")))]
     let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
         Box::new(command_handler![]);
@@ -598,13 +586,17 @@ fn main() {
                 Ok(settings) => (settings, None),
                 Err(error) => (settings::Settings::default(), Some(error)),
             };
+            let error = settings::export_prices(&dir, &settings).err().or(error);
             settings.autostart = app.autolaunch().is_enabled().unwrap_or(settings.autostart);
-            diagnostics::record("settings-loaded", serde_json::json!({
-                "syncEnabled": settings.sync_enabled,
-                "syncEndpointConfigured": !settings.sync_endpoint.is_empty(),
-                "syncTokenConfigured": sync::has_token(&dir),
-                "loadError": error.is_some(),
-            }));
+            diagnostics::record(
+                "settings-loaded",
+                serde_json::json!({
+                    "syncEnabled": settings.sync_enabled,
+                    "syncEndpointConfigured": !settings.sync_endpoint.is_empty(),
+                    "syncTokenConfigured": sync::has_token(&dir),
+                    "loadError": error.is_some(),
+                }),
+            );
             let sibling = std::env::current_exe()?
                 .parent()
                 .unwrap()
@@ -620,20 +612,33 @@ fn main() {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
             let cached_remotes = sync_state::cached_remotes(&dir, &settings);
-            let sync_status = if !settings.sync_enabled { "未启用" } else if cached_remotes.is_empty() { "等待同步" } else { "已载入上次同步记录" }.to_string();
+            let sync_status = if !settings.sync_enabled {
+                "未启用"
+            } else if cached_remotes.is_empty() {
+                "等待同步"
+            } else {
+                "已载入上次同步记录"
+            }
+            .to_string();
             app.manage(Arc::new(AppState {
                 dashboard: Mutex::new(Dashboard {
                     settings,
                     snapshot: None,
+                    speeds: Default::default(),
+                    credits: None,
+                    update: None,
+                    update_status: String::new(),
                     quotas,
-                    refreshing: false,
+                    refreshing: true,
                     error,
                     memory_status: "未启用".into(),
-                    remote_snapshots: cached_remotes,
+                    remote_snapshots: Arc::new(cached_remotes),
                     sync_status,
                 }),
-                refresh_lock: Mutex::new(()),
-                timer_changed: Notify::new(),
+                refresh: refresh::Scheduler::new(),
+                history: Mutex::new(None),
+                update_lock: Mutex::new(()),
+                publish_lock: Mutex::new(()),
                 receiver: Mutex::new(None),
                 pinned: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
@@ -657,11 +662,11 @@ fn main() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show(app),
                     "refresh" => {
-                        tauri::async_runtime::spawn(refresh(app.clone()));
+                        state(app).refresh.request();
                     }
                     "settings" => {
                         show(app);
-                        let _ = app.emit("open-settings", ());
+                        let _ = app.emit_to("main", "open-settings", ());
                     }
                     "quit" => lifecycle::quit(app),
                     _ => {}
@@ -701,68 +706,73 @@ fn main() {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = state(&health_app);
-                    if state.exiting.load(Ordering::Acquire) { break; }
-                    let bar = state.taskbar.status();
-                    diagnostics::record("heartbeat", serde_json::json!({
-                        "panelExists":health_app.get_webview_window("main").is_some(),
-                        "trayExists":health_app.tray_by_id("tokenbar").is_some(),
-                        "taskbarAttached":bar.attached, "taskbarPainted":bar.painted,
-                    }));
-                }
-            });
-            tauri::async_runtime::spawn(async move {
-                refresh(handle.clone()).await;
-                loop {
-                    let app_state = state(&handle);
-                    let seconds = app_state
-                        .dashboard
-                        .lock()
-                        .await
-                        .settings
-                        .refresh_seconds
-                        .clamp(60, 3600);
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
-                        _ = app_state.timer_changed.notified() => continue,
+                    if state.exiting.load(Ordering::Acquire) {
+                        break;
                     }
-                    refresh(handle.clone()).await;
+                    let bar = state.taskbar.status();
+                    diagnostics::record(
+                        "heartbeat",
+                        serde_json::json!({
+                            "panelExists":health_app.get_webview_window("main").is_some(),
+                            "trayExists":health_app.tray_by_id("tokenbar").is_some(),
+                            "taskbarAttached":bar.attached, "taskbarPainted":bar.painted,
+                        }),
+                    );
                 }
             });
+            refresh::start(handle.clone());
+            queries::schedule_update_checks(handle);
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                let _ = window.hide();
-                diagnostics::record("panel-close-hidden", serde_json::json!({}));
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
             }
-            tauri::WindowEvent::Destroyed => {
-                diagnostics::record("panel-destroyed", serde_json::json!({"label":window.label()}));
-                state(window.app_handle()).pinned.store(false, Ordering::Relaxed);
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    diagnostics::record("panel-close-hidden", serde_json::json!({}));
+                }
+                tauri::WindowEvent::Destroyed => {
+                    diagnostics::record(
+                        "panel-destroyed",
+                        serde_json::json!({"label":window.label()}),
+                    );
+                    state(window.app_handle())
+                        .pinned
+                        .store(false, Ordering::Relaxed);
+                }
+                tauri::WindowEvent::Focused(false)
+                    if !state(window.app_handle()).pinned.load(Ordering::Relaxed)
+                        && !state(window.app_handle()).taskbar.pointer_pressed() =>
+                {
+                    let _ = window.hide();
+                }
+                _ => {}
             }
-            tauri::WindowEvent::Focused(false)
-                if !state(window.app_handle()).pinned.load(Ordering::Relaxed)
-                    && !state(window.app_handle()).taskbar.pointer_pressed() =>
-            {
-                let _ = window.hide();
-            }
-            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("TokenBar could not start")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
-                diagnostics::record("exit-requested", serde_json::json!({"code":code,"prevented":code.is_none()}));
+                diagnostics::record(
+                    "exit-requested",
+                    serde_json::json!({"code":code,"prevented":code.is_none()}),
+                );
                 // Losing the last panel must not terminate a resident tray application.
                 if code.is_none() {
                     api.prevent_exit();
                     lifecycle::recover_panel(app);
+                } else {
+                    state(app).exiting.store(true, Ordering::Release);
                 }
-                else { state(app).exiting.store(true, Ordering::Release); }
             }
             tauri::RunEvent::Exit => {
                 diagnostics::record("exit", serde_json::json!({}));
-                if let Some(state) = app.try_state::<Arc<AppState>>() { state.taskbar.stop(); }
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.taskbar.stop();
+                }
             }
             _ => {}
         });
@@ -772,9 +782,20 @@ fn main() {
 #[tauri::command]
 async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
     match action.as_str() {
-        "destroy-panel" => app.get_webview_window("main").ok_or("missing panel")?.destroy().map_err(|e| e.to_string()),
-        "close-panel" => app.get_webview_window("main").ok_or("missing panel")?.close().map_err(|e| e.to_string()),
-        "quit" => { lifecycle::quit(&app); Ok(()) }
+        "destroy-panel" => app
+            .get_webview_window("main")
+            .ok_or("missing panel")?
+            .destroy()
+            .map_err(|e| e.to_string()),
+        "close-panel" => app
+            .get_webview_window("main")
+            .ok_or("missing panel")?
+            .close()
+            .map_err(|e| e.to_string()),
+        "quit" => {
+            lifecycle::quit(&app);
+            Ok(())
+        }
         _ => Err("invalid lifecycle test action".into()),
     }
 }
@@ -789,7 +810,7 @@ fn test_lifecycle_status(app: tauri::AppHandle) -> serde_json::Value {
 #[cfg(all(windows, feature = "ui-test"))]
 #[tauri::command]
 fn test_taskbar_click(app: tauri::AppHandle, index: usize) -> Result<(), String> {
-    if index >= 3 {
+    if index >= state(&app).taskbar.status().segment_count {
         return Err("无效的任务栏按钮索引。".into());
     }
     state(&app).taskbar.test_click(index);

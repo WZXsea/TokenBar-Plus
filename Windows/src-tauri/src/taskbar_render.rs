@@ -1,5 +1,5 @@
 //! Per-pixel text surface, with an almost transparent background hit region.
-use crate::taskbar::{Rect, Segment};
+use crate::taskbar::{Placement, Reading, Rect, Tone, CHART_WIDTH};
 use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
@@ -12,12 +12,6 @@ use windows_sys::Win32::{
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
-}
-fn lines(segment: &Segment) -> [String; 2] {
-    [
-        format!("{} 今日: {}", segment.title, segment.today),
-        format!("周剩余: {}", segment.quota),
-    ]
 }
 unsafe fn font(dpi: u32) -> HFONT {
     CreateFontW(
@@ -37,37 +31,93 @@ unsafe fn font(dpi: u32) -> HFONT {
         wide("微软雅黑").as_ptr(),
     )
 }
-pub unsafe fn label_width(segment: &Segment, dpi: u32) -> i32 {
-    let dc = GetDC(null_mut());
-    let font = font(dpi);
-    let previous = SelectObject(dc, font);
-    let width = lines(segment)
-        .iter()
-        .map(|line| {
-            let value = wide(line);
-            let mut size: SIZE = zeroed();
-            GetTextExtentPoint32W(dc, value.as_ptr(), value.len() as i32 - 1, &mut size);
-            size.cx
-        })
-        .max()
-        .unwrap_or(0)
-        + (8 * dpi / 96) as i32;
-    SelectObject(dc, previous);
-    DeleteObject(font);
-    ReleaseDC(null_mut(), dc);
-    width
+fn writing_color(tone: Tone, light: bool) -> [u8; 3] {
+    // Colors use DIB byte order (blue, green, red).
+    match (tone, light) {
+        (Tone::Neutral, true) => [0, 0, 0],
+        (Tone::Neutral, false) => [255, 255, 255],
+        (Tone::Active, true) => [54, 105, 10],
+        (Tone::Active, false) => [150, 220, 105],
+        (Tone::Slow, true) => [42, 31, 180],
+        (Tone::Slow, false) => [135, 126, 255],
+    }
+}
+
+fn premultiplied(color: [u8; 3], alpha: u8) -> [u8; 4] {
+    let [blue, green, red] =
+        color.map(|channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8);
+    [blue, green, red, alpha]
 }
 
 fn text_alpha(pixels: &mut [u8], light: bool) {
     for pixel in pixels.chunks_exact_mut(4) {
         let coverage = pixel[0].max(pixel[1]).max(pixel[2]);
-        // A nonzero alpha preserves the complete rectangular mouse target
-        // while leaving the taskbar wallpaper visible between glyphs.
-        let alpha = coverage.max(1);
-        let value = if light { 0 } else { alpha };
-        pixel.copy_from_slice(&[value, value, value, alpha]);
+        let tone = if pixel[0] > 0 {
+            Tone::Neutral
+        } else if pixel[1] > 0 {
+            Tone::Active
+        } else if pixel[2] > 0 {
+            Tone::Slow
+        } else {
+            Tone::Neutral
+        };
+        // A nonzero alpha preserves the rectangular mouse target between glyphs.
+        pixel.copy_from_slice(&premultiplied(writing_color(tone, light), coverage.max(1)));
     }
 }
+
+fn sparkline(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    area: Rect,
+    rates: &[f64],
+    color: [u8; 3],
+) {
+    if rates.is_empty() || area.width() <= 0 || area.height() <= 0 {
+        return;
+    }
+    let color = premultiplied(color, 220);
+    let put = |pixels: &mut [u8], x: i32, y: i32| {
+        if x >= 0 && x < width && y >= 0 && y < height {
+            let offset = ((y * width + x) * 4) as usize;
+            pixels[offset..offset + 4].copy_from_slice(&color);
+        }
+    };
+    let mut previous: Option<(i32, i32)> = None;
+    let last = rates.len().saturating_sub(1);
+    for (index, rate) in rates.iter().enumerate() {
+        let x = if last == 0 {
+            (area.left + area.right) / 2
+        } else {
+            area.left + index as i32 * (area.width() - 1) / last as i32
+        };
+        let y =
+            area.bottom - 1 - (rate.clamp(0.0, 1.0) * f64::from(area.height() - 1)).round() as i32;
+        if let Some((mut prev_x, mut prev_y)) = previous {
+            let dx = (x - prev_x).abs();
+            let dy = -(y - prev_y).abs();
+            let step_x = (x - prev_x).signum();
+            let step_y = (y - prev_y).signum();
+            let mut error = dx + dy;
+            while (prev_x, prev_y) != (x, y) {
+                put(pixels, prev_x, prev_y);
+                let twice = 2 * error;
+                if twice >= dy {
+                    error += dy;
+                    prev_x += step_x;
+                }
+                if twice <= dx {
+                    error += dx;
+                    prev_y += step_y;
+                }
+            }
+        }
+        put(pixels, x, y);
+        previous = Some((x, y));
+    }
+}
+
 struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -124,51 +174,44 @@ impl Drop for Surface {
         }
     }
 }
-pub unsafe fn render(
-    hwnd: HWND,
-    segments: &[Segment],
-    widths: &[i32],
-    area: Rect,
-    vertical: bool,
-    dpi: u32,
-    light: bool,
-) -> bool {
+pub unsafe fn render(hwnd: HWND, readings: &[Reading], placement: Placement, light: bool) -> bool {
+    let area = placement.area;
     let Some(surface) = Surface::new(area.width(), area.height()) else {
         return false;
     };
-    let font = font(dpi);
+    let font = font(placement.dpi);
     let previous = SelectObject(surface.dc, font);
-    SetTextColor(surface.dc, 0x00ffffff);
     SetBkMode(surface.dc, TRANSPARENT as i32);
-    let px = |n: i32| ((n as i64 * dpi as i64) / 96) as i32;
-    let count = segments.len().max(1) as i32;
-    for (index, segment) in segments.iter().enumerate() {
-        let (x, y, width, height) = if vertical {
-            (
-                0,
-                index as i32 * area.height() / count,
-                area.width(),
-                area.height() / count,
-            )
-        } else {
-            (
-                widths[..index].iter().sum::<i32>() + px(7) * index as i32,
-                0,
-                widths[index],
-                area.height(),
-            )
-        };
-        let top = y + (height - px(32)) / 2;
-        for (line_index, text) in lines(segment).iter().enumerate() {
+    let px = |n: i32| ((n as i64 * placement.dpi as i64) / 96) as i32;
+    for (index, reading) in readings.iter().enumerate() {
+        let column = placement.column(index);
+        let line_height = px(16).min(column.height() / reading.lines.len().max(1) as i32);
+        let top = column.top + (column.height() - line_height * reading.lines.len() as i32) / 2;
+        let text_right = column.right - px(4) - if placement.chart { px(CHART_WIDTH) } else { 0 };
+        for (line_index, line) in reading.lines.iter().enumerate() {
             let mut rect = RECT {
-                left: x + px(4),
-                right: x + width - px(4),
-                top: top + px(16) * line_index as i32,
-                bottom: top + px(16) * (line_index as i32 + 1),
+                left: column.left + px(4),
+                right: text_right,
+                top: top + line_height * line_index as i32,
+                bottom: top + line_height * (line_index as i32 + 1),
             };
+            // The alpha pass recolors these three mutually exclusive glyph masks.
+            SetTextColor(
+                surface.dc,
+                match line.tone {
+                    Tone::Neutral => 0x00ffffff,
+                    Tone::Active => 0x0000ff00,
+                    Tone::Slow => 0x000000ff,
+                },
+            );
             DrawTextW(
                 surface.dc,
-                wide(text).as_ptr(),
+                wide(if placement.compact {
+                    &line.compact
+                } else {
+                    &line.text
+                })
+                .as_ptr(),
                 -1,
                 &mut rect,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
@@ -178,10 +221,27 @@ pub unsafe fn render(
     SelectObject(surface.dc, previous);
     DeleteObject(font);
     GdiFlush();
-    text_alpha(
-        std::slice::from_raw_parts_mut(surface.bits, surface.length),
-        light,
-    );
+    let pixels = std::slice::from_raw_parts_mut(surface.bits, surface.length);
+    text_alpha(pixels, light);
+    if placement.chart {
+        for (index, reading) in readings.iter().enumerate() {
+            let column = placement.column(index);
+            let chart = Rect {
+                left: column.right - px(CHART_WIDTH - 2),
+                right: column.right - px(8),
+                top: column.top + px(6),
+                bottom: column.bottom - px(6),
+            };
+            sparkline(
+                pixels,
+                area.width(),
+                area.height(),
+                chart,
+                &reading.trend,
+                writing_color(reading.trend_tone, light),
+            );
+        }
+    }
     let size = SIZE {
         cx: area.width(),
         cy: area.height(),
@@ -218,5 +278,29 @@ mod tests {
         let mut dark = source;
         text_alpha(&mut dark, false);
         assert_eq!(dark, [1, 1, 1, 1, 128, 128, 128, 128, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn tint_and_trend_preserve_the_text_alpha_and_open_hit_area() {
+        let mut pixels = [0; 5 * 3 * 4];
+        pixels[..8].copy_from_slice(&[0, 0, 128, 0, 0, 128, 0, 0]);
+        text_alpha(&mut pixels, false);
+        let slow = premultiplied(writing_color(Tone::Slow, false), 128);
+        let active = premultiplied(writing_color(Tone::Active, false), 128);
+        assert_eq!(&pixels[..8], &[slow, active].concat());
+
+        let area = Rect {
+            left: 2,
+            top: 0,
+            right: 5,
+            bottom: 3,
+        };
+        let color = writing_color(Tone::Slow, false);
+        sparkline(&mut pixels, 5, 3, area, &[0.0, 1.0], color);
+        assert_eq!(&pixels[..8], &[slow, active].concat());
+        assert_eq!(&pixels[8..12], &[1, 1, 1, 1]);
+        assert_eq!(&pixels[16..20], &premultiplied(color, 220));
+        assert_eq!(&pixels[32..36], &premultiplied(color, 220));
+        assert_eq!(&pixels[48..52], &premultiplied(color, 220));
     }
 }

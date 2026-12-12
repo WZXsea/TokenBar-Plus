@@ -2,26 +2,42 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { compact, cost, locator, sessionsFor, sourceFor, throughput, tokenTotal, mergedSnapshot, sessionKey, sessionCost, requestCost, todayCost,
-  remainingPercent, weeklyPacing, quotaPaceComparison, cachePercentage, displayedBuckets, sessionModelDetails, requestModelDetails, currentRemotes, formatTPS, firstTokenTime, formatFirstTokenTime,
-  type Dashboard, type Day, type Platform, type QuotaWindow, type Request, type Session, type Settings, type Tokens, type Totals } from "./model";
+  cachePercentage, displayedBuckets, sessionModelDetails, requestModelDetails, currentRemotes, formatTPS, firstTokenTime, formatFirstTokenTime,
+  platformNames as names, platformList, platformSettings, enabledPlatforms, taskbarMetrics, defaultSections,
+  type Dashboard, type Day, type Platform, type Request, type Session, type Settings, type Snapshot, type Tokens, type Totals } from "./model";
+import { el } from "./dom";
+import { createSpeedPanel } from "./speed-view";
+import { historyBars, historyModels, uncategorizedModel, type HistoryBar, type HistoryRange } from "./history";
+import { modelColor } from "./speed";
+import { planBadge, quotaBody } from "./quota-view";
+import { sectionEditor } from "./layout-settings";
+import { pricingEditor } from "./pricing-settings";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let data: Dashboard | undefined;
 let platform: Platform = "codex";
-let view: "dashboard" | "settings" | "session" = "dashboard";
+type View = "dashboard" | "settings" | "sessions" | "session";
+let view: View = "dashboard";
+let renderedView: View | undefined;
+let renderedPlatform: Platform | undefined;
 let selectedSession: string | undefined;
-let chartDays = 30;
+let sessionReturnView: "dashboard" | "sessions" = "dashboard";
+let chartRange: HistoryRange = 7;
+let yearHistory: { key: string; pending?: true; snapshot?: Snapshot; error?: string } | undefined;
+const hiddenHistoryModels = new Map<Platform, Set<string>>();
+const inspectedDates = new Map<string, string>();
+const pinnedDates = new Map<string, string>();
+const scrollPositions = new Map<string, number>();
+const sectionOpen = new Map<string, boolean>();
+const mergedSnapshots = new WeakMap<Dashboard, Snapshot>();
 let pinned = false;
-let settingsDirty = false;
 let allDevices = true;
-const names: Record<Platform, string> = { codex: "Codex", claude: "Claude", grok: "Grok", antigravity: "Antigravity" };
+let dashboardGeneration = 0;
+const speed = createSpeedPanel();
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
+function statisticsTimeZone(): string {
+  return data?.settings.statisticsTimeZone === "local" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC";
 }
 function button(label: string, action: () => unknown, className = ""): HTMLButtonElement {
   const node = el("button", className, label);
@@ -71,16 +87,22 @@ function sectionTitle(title: string, aside?: HTMLElement): HTMLElement {
 function header(): HTMLElement {
   const node = el("header", "titlebar");
   const brand = el("div", "brand");
-  brand.append(el("span", "brand-mark", "T"), el("strong", "", "TokenBar"), el("span", "platform-label", "WINDOWS"));
+  brand.append(el("strong", "", "TokenBar"));
   brand.addEventListener("mousedown", event => { if (event.button === 0) void getCurrentWindow().startDragging(); });
   const actions = el("div", "actions");
   const pin = button(pinned ? "●" : "○", async () => {
     await invoke("set_pinned", { pinned: !pinned });
-    pinned = !pinned; document.querySelector("header")?.replaceWith(header());
+    pinned = !pinned;
+    pin.textContent = pinned ? "●" : "○";
+    pin.classList.toggle("active", pinned);
+    pin.title = pinned ? "取消固定窗口" : "固定窗口";
+    pin.setAttribute("aria-label", pin.title);
+    pin.setAttribute("aria-pressed", String(pinned));
   }, pinned ? "icon active" : "icon");
   pin.title = pinned ? "取消固定窗口" : "固定窗口";
   pin.setAttribute("aria-label", pin.title);
-  const settings = button("⚙", () => { view = "settings"; settingsDirty = false; render(); }, "icon");
+  pin.setAttribute("aria-pressed", String(pinned));
+  const settings = button("⚙", () => { view = "settings"; render(); }, "icon");
   settings.title = "设置"; settings.setAttribute("aria-label", "设置");
   const close = button("×", () => getCurrentWindow().hide(), "icon");
   close.title = "收起到托盘"; close.setAttribute("aria-label", close.title);
@@ -89,53 +111,9 @@ function header(): HTMLElement {
   return node;
 }
 
-function resetText(timestamp?: number): string {
-  if (!timestamp) return "Reset time unavailable";
-  const minutes = Math.max(0, Math.ceil((timestamp - Date.now()) / 60000));
-  if (!minutes) return "Waiting for reset update";
-  const hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
-  return "resets in " + (days ? days + "d " + hours % 24 + "h" : hours ? hours + "h " + minutes % 60 + "m" : minutes + "m");
-}
-function quotaRow(label: string, window: QuotaWindow, measuredAt = Date.now()): HTMLElement {
-  const row = el("div", "quota-row");
-  const line = el("div", "quota-label");
-  const caption = el("span"); caption.append(el("strong", "", label));
-  const pacing = label === "Weekly" && (window.resetsAtMs ?? 0) > Date.now() ? weeklyPacing(window, measuredAt, data?.settings.usesWeekdayWeeklyPacing ?? false) : undefined;
-  if (pacing) caption.append(el("span", "muted", " · " + resetText(window.resetsAtMs)));
-  line.append(caption, el("strong", "", remainingPercent(window).toFixed(0) + "% left"));
-  const tint = remainingPercent(window) < 10 ? " critical-fill" : remainingPercent(window) < 20 ? " warning-fill" : "";
-  const track = el("div", pacing ? "track segmented-quota" : "track");
-  if (pacing) {
-    for (let i = 0; i < pacing.segments; i++) {
-      const segment = el("span", "quota-segment");
-      const fill = el("span", "fill" + tint);
-      fill.style.width = Math.max(0, Math.min(100, pacing.actual * pacing.segments - i * 100)) + "%";
-      segment.append(fill); track.append(segment);
-    }
-    const marker = el("span", "pace-marker");
-    marker.style.left = "clamp(1px, " + pacing.expected + "%, calc(100% - 1px))"; track.append(marker);
-  } else {
-    const fill = el("div", "fill" + tint);
-    fill.style.width = remainingPercent(window) + "%"; track.append(fill);
-  }
-  track.setAttribute("role", "progressbar");
-  track.setAttribute("aria-label", label + (pacing ? "已用额度" : "剩余额度"));
-  track.setAttribute("aria-valuenow", String(pacing ? pacing.actual : remainingPercent(window)));
-  track.setAttribute("aria-valuemin", "0"); track.setAttribute("aria-valuemax", "100");
-  row.append(line, track);
-  if (pacing) {
-    const pace = el("div", "pace-caption muted");
-    const comparison = quotaPaceComparison(pacing.delta);
-    pace.append(el("span", "", (pacing.weekdaysOnly ? "Workday " : "Day ") + pacing.day + "/" + pacing.segments + " · " + pacing.actual.toFixed(0) + "% used"),
-      el("span", "", pacing.expected.toFixed(0) + "% expected · "),
-      el("span", comparison.className, comparison.text));
-    row.append(pace);
-  } else row.append(el("div", "quota-reset muted", resetText(window.resetsAtMs)));
-  return row;
-}
 function totalLabel(tokens: Tokens): HTMLElement {
   const label = el("div", "total-label");
-  label.append(el("strong", "", compact(tokenTotal(tokens))), el("span", "muted", " tokens"));
+  label.append(el("strong", "", compact(tokenTotal(tokens))), el("span", "muted", "Token"));
   return label;
 }
 function stackedBar(tokens: Tokens): HTMLElement {
@@ -167,99 +145,146 @@ function totalsSection(title: string, totals: Totals, costText: string, detailed
     section.append(legend);
   }
   const meta = el("div", "totals-meta");
-  meta.append(el("span", "muted", "Cache " + cachePercentage(totals.tokens) + " · " + totals.sessionCount + " sessions · " + totals.requestCount + " turns"),
+  meta.append(el("span", "muted", "缓存 " + cachePercentage(totals.tokens) + " · " + totals.sessionCount + " 个会话 · " + totals.requestCount + " 轮"),
     el("strong", "cost", costText));
   section.append(meta);
   if (detailed) {
     const tps = formatTPS(totals.averageGenerationTokensPerSecond ?? undefined);
-    const metrics = el("p", "muted small", (tps ? "Avg " + tps + " · " : "")
-      + "平均首字 " + formatFirstTokenTime(totals.averageTimeToFirstTokenMs));
-    metrics.title = "首字时间仅统计有记录的请求；缺少记录时显示 —。";
+    const metrics = el("p", "muted small", (tps ? "平均 " + tps + " · " : "")
+      + "平均首 Token " + formatFirstTokenTime(totals.averageTimeToFirstTokenMs));
+    metrics.title = "首 Token 时间按有记录的请求计算。";
     section.append(metrics);
   }
   return section;
 }
-function dashboard(): HTMLElement {
-  const main = el("main", "content dashboard");
+function panelSection(key: string, section: HTMLElement, openByDefault = true): HTMLDetailsElement {
+  const result = el("details", "card dash-section");
+  result.dataset.panel = key;
+  result.dataset.focusScope = key;
+  result.open = sectionOpen.get(key) ?? openByDefault;
+  const summary = el("summary", "dash-summary");
+  summary.dataset.focusId = "summary";
+  const heading = section.querySelector(".section-title")!;
+  summary.append(...heading.children);
+  heading.remove();
+  const body = el("div", section.className.replace(/^card ?/, "dash-body "));
+  body.append(...section.children);
+  result.append(summary, body);
+  result.addEventListener("toggle", () => { if (result.isConnected) sectionOpen.set(key, result.open); });
+  return result;
+}
+
+function dashboard(): HTMLElement[] {
+  const panels: HTMLElement[] = [];
+  const sections = data?.settings.sections ?? defaultSections;
+  function arranged() {
+    const entries = new Map(panels.map(node => [node.dataset.panel, node]));
+    return Array.from(new Set(["platforms", "devices", "update", "error", ...sections, "usage", "pricing", "cost-note"]))
+      .flatMap(key => {
+        const entry = entries.get(key);
+        return entry ? [entry] : [];
+      });
+  }
   const tabs = el("nav", "provider-tabs"); tabs.setAttribute("aria-label", "平台");
-  const platforms: Platform[] = ["codex", ...(data?.settings.showClaude ? ["claude" as const] : []), ...(data?.settings.showGrok ? ["grok" as const] : []), ...(data?.settings.showAntigravity ? ["antigravity" as const] : [])];
+  tabs.dataset.panel = "platforms";
+  const platforms = enabledPlatforms(data?.settings);
+  tabs.style.setProperty("--platform-count", String(platforms.length));
   for (const item of platforms) {
-    const tab = button(names[item], () => { platform = item; render(); return invoke("set_active_platform", { platform: item }); }, item === platform ? "selected" : "");
+    const tab = button(names[item], () => {
+      if (item === platform) return;
+      platform = item;
+      render();
+      return invoke("set_active_platform", { platform: item });
+    }, item === platform ? "selected" : "");
+    tab.dataset.focusId = item;
     tab.setAttribute("aria-pressed", String(platform === item)); tabs.append(tab);
   }
-  main.append(tabs);
+  panels.push(tabs);
   if (data?.settings.syncEnabled) {
     const devices = el("div", "device-scope");
+    devices.dataset.panel = "devices";
     const selector = el("select");
     selector.setAttribute("aria-label", "统计设备");
+    selector.dataset.focusId = "scope";
     const count = data.snapshot ? currentRemotes(data.snapshot, data.remoteSnapshots).length : data.remoteSnapshots.length;
     for (const [value, label] of [["local", "本机"], ["all", "全部设备（" + (1 + count) + "）"]]) {
       const option = el("option", "", label); option.value = value; selector.append(option);
     }
     selector.value = allDevices ? "all" : "local";
-    selector.addEventListener("change", () => { void invoke("set_sync_scope", {allDevices:selector.value === "all"}).catch(notify); });
-    devices.append(selector, el("span", "muted small", data.syncStatus)); main.append(devices);
+    selector.selectedOptions[0]?.setAttribute("selected", "");
+    selector.addEventListener("change", () => {
+      allDevices = selector.value === "all";
+      render();
+      void invoke("set_sync_scope", { allDevices }).catch(notify);
+    });
+    devices.append(selector, el("span", "muted small", data.syncStatus));
+    panels.push(devices);
+  }
+  if (sections.includes("speed")) {
+    speed.section.dataset.panel = "speed";
+    speed.update(platform, data?.speeds?.[platform], statisticsTimeZone());
+    panels.push(speed.section);
+  }
+  if (data?.update) {
+    const update = releaseSummary(data.update, false);
+    update.dataset.panel = "update";
+    panels.push(update);
   }
   const quota = data?.quotas[platform];
-  const quotaCard = el("section", "card");
-  quotaCard.append(sectionTitle("Quota", el("span", "muted small", allDevices ? "本机账户" : "")));
-  if (quota?.weekly) quotaCard.append(quotaRow("Weekly", quota.weekly, quota.updatedAtMs));
-  if (quota?.session) quotaCard.append(quotaRow("5-hour", quota.session, quota.updatedAtMs));
-  if (quota?.availableResetCredits != null) {
-    const credits = el("div", "reset-credits");
-    credits.append(el("strong", "", "↻  Extra resets"), el("strong", "", quota.availableResetCredits + " available"));
-    quotaCard.append(credits);
+  if (sections.includes("quota") && (quota || (["codex", "claude", "grok", "antigravity"] as Platform[]).includes(platform))) {
+    const quotaCard = el("section", "card");
+    const info = el("span", "quota-info muted small");
+    const badge = planBadge(quota?.planType);
+    if (badge) info.append(badge);
+    info.append(document.createTextNode(quota?.updatedAtMs ? dateTime(quota.updatedAtMs) + " 采样" : "本机"));
+    quotaCard.append(sectionTitle("账户额度", info));
+    if (quota && data) quotaCard.append(quotaBody(quota, data.settings));
+    if (quota?.error) quotaCard.append(el("p", "notice", (quota.session || quota.weekly ? "上次结果 · " : "") + quota.error));
+    else if (!quota?.session && !quota?.weekly) quotaCard.append(el("p", "muted", data?.refreshing ? "正在读取额度…" : "等待额度记录"));
+    panels.push(panelSection("quota", quotaCard));
   }
-  if (quota?.error) quotaCard.append(el("p", "notice", (quota.session || quota.weekly ? "显示上次结果 · " : "") + quota.error));
-  else if (!quota?.session && !quota?.weekly) quotaCard.append(el("p", "muted", "正在读取额度…"));
-  main.append(quotaCard);
-  if (data?.error) main.append(el("p", "notice error", data.error + (data.snapshot ? " 当前显示上次统计。" : "")));
+  if (data?.error) {
+    const error = el("p", "notice error", data.error + (data.snapshot ? " 当前显示上次统计。" : ""));
+    error.dataset.panel = "error";
+    panels.push(error);
+  }
   const snapshot = visibleSnapshot();
   const source = sourceFor(snapshot, platform);
   if (!data?.snapshot) {
     const loading = el("section", "empty");
-    loading.append(el("div", data?.refreshing ? "spinner" : ""), el("h2", "", data?.refreshing ? "正在读取本地活动" : "还没有统计数据"),
-      el("p", "muted", "首次扫描可能需要一些时间。完成后会自动显示。"));
-    main.append(loading); return main;
-  }
-  if (source) {
-    main.append(totalsSection("Today", source.today, todayCost(source.today, sessionsFor(snapshot, platform), source.days.at(-1)?.date ?? ""), true));
-    if (source.weeklySinceReset) {
-      main.append(totalsSection("Since weekly reset", source.weeklySinceReset.totals, source.weeklySinceReset.totals.costUsd === 0 && tokenTotal(source.weeklySinceReset.totals.tokens) > 0 ? "—" : cost(source.weeklySinceReset.totals.costUsd), false));
-    }
-    main.append(activityChart(source.days));
-  } else {
-    main.append(el("section", "empty", "最近 30 天没有 " + names[platform] + " 的本地活动。"));
+    loading.dataset.panel = "usage";
+    loading.append(el("div", data?.refreshing ? "spinner" : ""), el("h2", "", data?.refreshing ? "正在读取本地活动" : "等待活动记录"));
+    panels.push(loading);
+    return arranged();
   }
   const sessions = sessionsFor(snapshot, platform);
-  const recent = el("section", "card sessions");
-  recent.append(sectionTitle("Recent Sessions", el("span", "muted small", (allDevices ? "设备最近快照 · " : "本机今日 · ") + sessions.length)));
-  for (const session of sessions.slice(0, data.settings.recentLimit)) {
-    const row = button("", () => { selectedSession = sessionKey(session); view = "session"; render(); }, "session-row");
-    const title = el("div", "session-title", session.title || session.requests[0]?.promptPreview || session.id);
-    const sub = el("div", "session-meta muted");
-    const usage = el("span", "session-usage");
-    const price = el("span", "cost", sessionCost(session));
-    price.title = price.textContent === "—" ? "费用未知" : "会话费用：" + price.textContent;
-    usage.append(el("span", "", compact(tokenTotal(session.tokens))), price, el("span", "", "›"));
-    sub.append(el("span", "", (session.deviceName || session.workspaceLabel || names[platform]) + " · " + dateTime(session.endedAtMs)),
-      usage);
-    row.append(title, modelDetails(sessionModelDetails(session), "session-models muted"), sub); recent.append(row);
+  if (source) {
+    if (sections.includes("today")) panels.push(panelSection("today", totalsSection("今日用量", source.today,
+      todayCost(source.today, sessions, source.days.at(-1)?.date ?? "", statisticsTimeZone()), true)));
+    if (sections.includes("weekly") && source.weeklySinceReset) {
+      const totals = source.weeklySinceReset.totals;
+      panels.push(panelSection("weekly", totalsSection("本周重置以来", totals, totals.costUsd === 0 && tokenTotal(totals.tokens) > 0 ? "—" : cost(totals.costUsd), false)));
+    }
+  } else {
+    const empty = el("p", "dash-empty muted", "近 30 天暂无 " + names[platform] + " 的活动记录。");
+    empty.dataset.panel = "usage";
+    panels.push(empty);
   }
-  if (!sessions.length) recent.append(el("p", "muted", "还没有会话记录。"));
-  main.append(recent);
-  if (platform === "codex") {
+
+  if (sections.includes("history")) panels.push(activityChart(source?.days ?? []));
+  if (sections.includes("recent")) panels.push(recentSection(sessions, data.settings.recentLimit ?? 3));
+  if (sections.includes("memory") && platform === "codex") {
     const memory = data.snapshot.memoryUsage;
     if (memory || data.settings.memoryEnabled) {
       const card = el("section", "card");
-      card.append(sectionTitle("Codex Memory", el("span", "muted small", "本机 · 最近 30 天")));
+      card.append(sectionTitle("Codex 记忆用量", el("span", "muted small", "本机 · 近 30 天")));
       if (memory) {
         const line = el("div", "weekly");
-        line.append(el("span", "", "Phase 1  " + compact(memory.rangeTotals.phase1.total)),
-          el("span", "", "Phase 2  " + compact(memory.rangeTotals.phase2.total)));
-        card.append(line, el("p", "muted small", memory.observationCount + " 条观测 · " + (memory.lastMemoryReceivedAtMs ? dateTime(memory.lastMemoryReceivedAtMs) : "等待 Memory 指标")));
+        line.append(el("span", "", "阶段 1 · " + compact(memory.rangeTotals.phase1.total)),
+          el("span", "", "阶段 2 · " + compact(memory.rangeTotals.phase2.total)));
+        card.append(line, el("p", "muted small", memory.observationCount + " 条观测 · " + (memory.lastMemoryReceivedAtMs ? dateTime(memory.lastMemoryReceivedAtMs) : "等待记忆指标")));
       }
-      card.append(el("p", "muted small", data.memoryStatus)); main.append(card);
+      card.append(el("p", "muted small", data.memoryStatus)); panels.push(panelSection("memory", card, false));
     }
   }
   const pricing = data.snapshot.pricingCatalog;
@@ -267,57 +292,264 @@ function dashboard(): HTMLElement {
     const source = pricing.source === "openrouter" ? "本机价格表：OpenRouter" : "本机价格表：内置";
     const status = pricing.status === "update-failed" || pricing.status === "retry-wait" ? " · 更新暂不可用" : "";
     const updated = pricing.updatedAtMs ? " · " + dateTime(pricing.updatedAtMs) + " 更新" : "";
-    main.append(el("p", "footnote", source + updated + status));
+    const note = el("p", "footnote", source + updated + status);
+    note.dataset.panel = "pricing";
+    panels.push(note);
   }
-  main.append(el("p", "footnote", platform === "grok" ? "费用来自 Grok 本地记录 · 请求内容仅在本机读取" : "按当前报价估算 · 无匹配报价时使用内置费率 · 请求内容仅在本机读取"));
+  if (sections.includes("today") || sections.includes("history") || sections.includes("recent")) {
+    const note = el("p", "footnote", platform === "grok" ? "费用来自 Grok 本地记录 · 请求内容仅在本机读取" : "费用按当前报价估算 · 请求内容仅在本机读取");
+    note.dataset.panel = "cost-note";
+    panels.push(note);
+  }
+  return arranged();
+}
+
+function recentSection(sessions: Session[], recentLimit: number) {
+  const recent = el("section", "card sessions");
+  recent.append(sectionTitle("最近会话", el("span", "muted small", sessions.length + " 个")));
+  for (const session of sessions.slice(0, recentLimit)) recent.append(sessionRow(session, "dashboard"));
+  if (!sessions.length) recent.append(el("p", "muted", "暂无会话记录。"));
+  if (sessions.length > recentLimit) {
+    const more = button("更多会话 ›", () => { view = "sessions"; render(); }, "more-sessions");
+    more.dataset.focusId = "more";
+    recent.append(more);
+  }
+  return panelSection("recent", recent);
+}
+
+function releaseSummary(release: NonNullable<Dashboard["update"]>, showNotes: boolean) {
+  const notice = el("div", "release-summary");
+  const label = el("strong", "", release.tag + " 可更新");
+  label.title = release.assetName;
+  const link = button("查看发行说明", () => invoke("open_release", { tag: release.tag }), "small");
+  link.dataset.focusId = "release";
+  const heading = el("div", "section-title");
+  heading.append(label, link);
+  notice.append(heading);
+  if (showNotes && release.notes.trim()) notice.append(el("p", "release-notes muted small", release.notes));
+  return notice;
+}
+
+function updateSettingsStatus() {
+  const status = app.querySelector<HTMLElement>("[data-update-status]");
+  if (!status) return;
+  const message = data?.updateStatus ?? "";
+  if (status.textContent !== message) status.textContent = message;
+  const release = app.querySelector("[data-update-release]");
+  const latest = data?.update;
+  if (release && release.firstElementChild?.getAttribute("data-release-tag") !== latest?.tag) {
+    release.replaceChildren();
+    if (latest) {
+      const summary = releaseSummary(latest, true);
+      summary.dataset.releaseTag = latest.tag;
+      release.append(summary);
+    }
+  }
+}
+
+function sessionRow(session: Session, returnView: "dashboard" | "sessions"): HTMLElement {
+  const row = button("", () => {
+    selectedSession = sessionKey(session);
+    sessionReturnView = returnView;
+    view = "session";
+    render();
+  }, "session-row");
+  row.dataset.focusId = sessionKey(session);
+  const title = el("div", "session-title", session.title || session.requests[0]?.promptPreview || session.id);
+  const sub = el("div", "session-meta muted");
+  const usage = el("span", "session-usage");
+  const price = el("span", "cost", sessionCost(session));
+  price.title = price.textContent === "—" ? "费用未知" : "会话费用：" + price.textContent;
+  usage.append(el("span", "", compact(tokenTotal(session.tokens))), price, el("span", "", "›"));
+  const context = [session.deviceId ? session.deviceName || "远端设备" : "本机", session.workspaceLabel, dateTime(session.endedAtMs)].filter(Boolean);
+  sub.append(el("span", "", context.join(" · ")), usage);
+  row.append(title, modelDetails(sessionModelDetails(session), "session-models muted"), sub);
+  return row;
+}
+
+function sessionsView(): HTMLElement {
+  const main = el("main", "content session-list");
+  const sessions = sessionsFor(visibleSnapshot(), platform);
+  main.append(button("‹ 返回面板", () => { view = "dashboard"; render(); }, "back"),
+    el("h1", "", "全部会话"), el("p", "muted small", names[platform] + " · " + sessions.length + " 个会话"));
+  for (const session of sessions) main.append(sessionRow(session, "sessions"));
   return main;
+}
+
+function yearCacheKey() {
+  return JSON.stringify([data?.snapshot?.timezone, data?.snapshot?.days.at(-1)?.date, data?.settings.statisticsTimeZone, data?.settings.customPricing]);
+}
+
+function loadYearHistory() {
+  const key = yearCacheKey();
+  if (yearHistory?.key === key) return;
+  const request = { key, pending: true as const };
+  yearHistory = request;
+  void invoke<Snapshot>("get_year_history").then(snapshot => {
+    if (yearHistory !== request) return;
+    yearHistory = { key, snapshot };
+    if (view === "dashboard" && chartRange === 12) render();
+  }).catch(error => {
+    if (yearHistory !== request) return;
+    yearHistory = { key, error: String(error) };
+    if (view === "dashboard" && chartRange === 12) render();
+  });
 }
 
 function activityChart(days: Day[]): HTMLElement {
   const card = el("section", "card");
-  const toggle = el("div", "segmented");
-  for (const range of [7, 30]) toggle.append(button(range + " 天", () => { chartDays = range; render(); }, range === chartDays ? "selected" : ""));
-  const visible = days.slice(-chartDays);
-  const total = visible.reduce((sum, day) => sum + tokenTotal(day.tokens), 0);
-  const header = sectionTitle("Activity", el("strong", "range-total", compact(total) + " tokens"));
-  header.insertBefore(toggle, header.lastChild); card.append(header);
-  const max = Math.max(1, ...visible.map(d => tokenTotal(d.tokens)));
-  const chart = el("div", "chart");
-  const detail = el("div", "chart-detail muted small", "指向日期，查看模型用量");
-  for (const [index, day] of visible.entries()) {
-    const count = tokenTotal(day.tokens);
-    const bar = button("", () => inspect(day), "chart-column");
-    bar.setAttribute("aria-label", day.date + "，" + compact(count) + " tokens");
-    const height = el("span", "bar"); height.style.height = Math.max(count ? 3 : 1, count / max * 67) + "px";
-    bar.append(height, el("span", "chart-date muted", chartDays === 7 || index === 0 || index === visible.length - 1 ? day.date.slice(5) : ""));
-    bar.addEventListener("mouseenter", () => inspect(day));
-    bar.addEventListener("focus", () => inspect(day));
-    chart.append(bar);
+  const chartPlatform = platform;
+  const range = chartRange;
+  const toggle = el("div", "segmented history-range");
+  toggle.setAttribute("role", "group");
+  toggle.setAttribute("aria-label", "历史时间范围");
+  for (const value of [7, 30, 12] as const) {
+    const selected = value === range;
+    const control = button(value === 12 ? "近 12 个月" : "近 " + value + " 天", () => {
+      if (chartRange === value) return;
+      chartRange = value;
+      render();
+    }, selected ? "selected" : "");
+    control.dataset.focusId = String(value);
+    control.setAttribute("aria-pressed", String(selected));
+    toggle.append(control);
   }
-  function inspect(day: Day) {
-    detail.replaceChildren(el("strong", "", day.date + " · " + compact(tokenTotal(day.tokens)) + " tokens"));
-    for (const model of day.models ?? []) detail.append(el("span", "", model.model + "  " + compact(tokenTotal(model.tokens))));
+  if (range === 12) {
+    loadYearHistory();
+    const status = yearHistory;
+    if (!status?.snapshot) {
+      card.append(sectionTitle("使用记录", el("span", "muted small", "本机")), toggle);
+      const message = el("p", status?.error ? "notice" : "muted small",
+        status?.error ? "无法读取本机年度记录：" + status.error : "正在读取本机年度记录…");
+      card.append(message);
+      if (status?.error) card.append(button("重试", () => { yearHistory = undefined; render(); }, "small"));
+      return panelSection("history", card);
+    }
+    days = sourceFor(status.snapshot, chartPlatform)?.days ?? [];
   }
+  const lastDay = range === 12 ? yearHistory?.snapshot?.days.at(-1)?.date : undefined;
+  const visible = historyBars(days, range, lastDay);
+  const models = historyModels(visible).filter(([, count]) => count > 0);
+  const hidden = hiddenHistoryModels.get(chartPlatform) ?? new Set<string>();
+  const selectedModels = models.filter(([model]) => !hidden.has(model));
+  const modelCounts = (bar: HistoryBar) => selectedModels.map(([model]) => [model, bar.models.get(model) ?? 0] as const);
+  const barTotal = (bar: HistoryBar) => modelCounts(bar).reduce((sum, [, count]) => sum + count, 0);
+  const total = selectedModels.reduce((sum, [, count]) => sum + count, 0);
+  const tint = (model: string) => model === uncategorizedModel ? "var(--muted)" : modelColor(model);
+  const readout = el("strong", "range-total", compact(total) + " Token");
+  if (range === 12) readout.title = "近 12 个月 · 本机";
+  card.append(sectionTitle("使用记录", readout), toggle);
+
+  const legend = el("div", "history-legend speed-filters");
+  legend.setAttribute("role", "group");
+  legend.setAttribute("aria-label", "切换图中显示的模型");
+  for (const [name, count] of models) {
+    const enabled = !hidden.has(name);
+    const item = button(name, () => {
+      if (hidden.has(name)) hidden.delete(name);
+      else hidden.add(name);
+      hiddenHistoryModels.set(chartPlatform, hidden);
+      render();
+    });
+    item.dataset.focusId = "model:" + name;
+    item.setAttribute("aria-pressed", String(enabled));
+    item.title = name + " · " + compact(count) + " Token";
+    const dot = el("i");
+    dot.style.backgroundColor = tint(name);
+    item.prepend(dot);
+    legend.append(item);
+  }
+  if (models.length) card.append(legend);
+
+  const max = Math.max(1, ...visible.map(barTotal));
+  const chart = el("div", "history-plot");
+  const axis = el("div", "history-axis muted");
+  axis.append(el("span", "", models.length ? compact(max) : "0"), el("span", "", "0"));
+  const columns = el("div", "chart");
+  chart.append(axis, columns);
+  const detail = el("div", "chart-detail muted small");
+  const hint = !models.length ? "暂无用量记录" : !selectedModels.length ? "启用模型后显示用量" : "选择日期查看各模型用量";
+  const inspectKey = range + ":" + chartPlatform;
+  for (const [index, bar] of visible.entries()) {
+    const count = barTotal(bar);
+    const control = button("", () => {
+      if (pinnedDates.get(inspectKey) === bar.label) pinnedDates.delete(inspectKey);
+      else pinnedDates.set(inspectKey, bar.label);
+      for (const column of columns.querySelectorAll<HTMLElement>(".chart-column")) {
+        column.setAttribute("aria-pressed", String(pinnedDates.get(inspectKey) === column.dataset.focusId));
+      }
+      inspect(bar);
+    }, "chart-column");
+    control.dataset.focusId = bar.label;
+    control.setAttribute("aria-label", bar.label + "，" + compact(count) + " Token");
+    control.setAttribute("aria-pressed", String(pinnedDates.get(inspectKey) === bar.label));
+    const stack = el("span", "bar");
+    stack.style.height = Math.max(count ? 3 : 1, count / max * 65) + "px";
+    for (const [model, amount] of modelCounts(bar)) {
+      if (!amount) continue;
+      const segment = el("span");
+      segment.style.backgroundColor = tint(model);
+      segment.style.flexGrow = String(amount / count);
+      stack.append(segment);
+    }
+    const label = bar.label.slice(5);
+    const showLabel = visible.length <= 7 || index === 0 || index === visible.length - 1 || range === 12 && index % 3 === 0;
+    control.append(stack, el("span", "chart-date muted", showLabel ? label : ""));
+    control.addEventListener("mouseenter", () => inspect(bar));
+    control.addEventListener("focus", () => inspect(bar));
+    columns.append(control);
+  }
+  function inspect(bar?: HistoryBar) {
+    if (!bar) {
+      inspectedDates.delete(inspectKey);
+      detail.textContent = hint;
+      return;
+    }
+    inspectedDates.set(inspectKey, bar.label);
+    const amount = barTotal(bar);
+    detail.replaceChildren(el("strong", "", bar.label + " · " + compact(amount) + " Token"));
+    for (const [model, count] of modelCounts(bar)) {
+      if (count) detail.append(el("span", "", model + "  " + compact(count) + " · " + Math.round(count / amount * 100) + "%"));
+    }
+  }
+  inspect(visible.find(bar => bar.label === (inspectedDates.get(inspectKey) ?? pinnedDates.get(inspectKey))));
+  columns.addEventListener("mouseleave", () => {
+    const focused = document.activeElement instanceof HTMLElement && columns.contains(document.activeElement) ? document.activeElement.dataset.focusId : undefined;
+    inspect(visible.find(bar => bar.label === (focused ?? pinnedDates.get(inspectKey))));
+  });
   const meta = el("div", "totals-meta muted");
-  meta.append(el("span", "", chartDays + " days · UTC"), el("span", "", visible.reduce((sum, d) => sum + d.requestCount, 0) + " turns · " + compact(total / Math.max(1, visible.length)) + "/day"));
-  card.append(chart, detail, meta); return card;
+  meta.append(el("span", "", (range === 12 ? "本机 · " : "") + (data?.settings.statisticsTimeZone === "local" ? "本地时区" : "UTC")));
+
+  if (visible.length) card.append(chart, detail);
+  else card.append(el("p", "muted small", hint));
+  card.append(meta);
+  return panelSection("history", card);
 }
 
 function visibleSnapshot() {
-  return data?.snapshot && allDevices && data.settings.syncEnabled
-    ? mergedSnapshot(data.snapshot, data.remoteSnapshots) : data?.snapshot;
+  if (!data?.snapshot || !allDevices || !data.settings.syncEnabled) return data?.snapshot;
+  let merged = mergedSnapshots.get(data);
+  if (!merged) {
+    merged = mergedSnapshot(data.snapshot, data.remoteSnapshots);
+    mergedSnapshots.set(data, merged);
+  }
+  return merged;
 }
 function sessionView(): HTMLElement {
   const main = el("main", "content");
-  main.append(button("‹ 返回面板", () => { view = "dashboard"; render(); }, "back"));
+  main.append(button(sessionReturnView === "sessions" ? "‹ 返回会话" : "‹ 返回面板", () => { view = sessionReturnView; render(); }, "back"));
   const session = sessionsFor(visibleSnapshot(), platform).find(s => sessionKey(s) === selectedSession);
   if (!session) { main.append(el("p", "notice", "该会话已不在当前统计中。")); return main; }
   main.append(el("h1", "detail-title", session.title || session.id),
     el("p", "muted small", names[platform] + " · " + dateTime(session.startedAtMs)), modelDetails(sessionModelDetails(session)));
   const actions = el("div", "detail-actions");
   actions.append(button("复制会话", () => copy(locator(session))));
-  if (platform !== "grok" && !session.deviceId) actions.append(button(platform === "claude" ? "打开 Claude 会话列表" : platform === "antigravity" ? "在 Antigravity 中打开" : "在 Codex 中打开", () =>
-    invoke("open_session", { platform, sessionId: session.id })));
+  const launchLabel = ({
+    codex: "在 Codex 中打开", claude: "打开 Claude Code 会话列表", antigravity: "在 Antigravity 中打开",
+    zcode: "打开 ZCode", workbuddy: "打开 WorkBuddy", grok: undefined,
+  })[platform];
+  if (!session.deviceId && launchLabel) actions.append(button(launchLabel, () =>
+    invoke("open_session", { platform: session.platform, sessionId: session.id })));
   const costSummary = el("div", "session-cost-summary");
   costSummary.append(el("span", "muted small", "会话费用"), el("strong", "cost", sessionCost(session)));
   main.append(actions, costSummary, tokenRows(session.tokens));
@@ -328,11 +560,11 @@ function sessionView(): HTMLElement {
     const summary = el("summary", "turn-summary");
     const heading = el("div", "turn-heading");
     const name = el("span");
-    name.append(el("strong", "", "Turn " + (index + 1)));
-    if (request.serviceTier === "fast" || request.serviceTier === "mixed") name.append(el("span", "badge", request.serviceTier.toUpperCase()));
+    name.append(el("strong", "", "第 " + (index + 1) + " 轮"));
+    if (request.serviceTier === "fast" || request.serviceTier === "mixed") name.append(el("span", "badge", request.serviceTier === "fast" ? "快速" : "混合"));
     heading.append(name, el("strong", "cost", requestCost(request)));
     const tps = throughput(request);
-    const metrics = el("div", "turn-metrics muted small", compact(tokenTotal(request.tokens)) + " tokens" + (tps ? " · " + (formatTPS(tps) ?? tps.toFixed(1) + " tok/s") : ""));
+    const metrics = el("div", "turn-metrics muted small", compact(tokenTotal(request.tokens)) + " Token" + (tps ? " · " + (formatTPS(tps) ?? tps.toFixed(1) + " tok/s") : ""));
     summary.append(heading, metrics, modelDetails(requestModelDetails(request)), el("p", "preview", request.promptPreview || request.model));
     turn.append(summary);
     let loaded = false;
@@ -349,8 +581,8 @@ function sessionView(): HTMLElement {
 function requestRow(session: Session, request: Request): HTMLElement {
   const row = el("div", "request");
   const meta = el("div", "request-meta");
-  meta.append(el("span", "muted small", compact(tokenTotal(request.tokens)) + " tokens · 首字 " + formatFirstTokenTime(firstTokenTime(request))), el("strong", "cost small", requestCost(request)));
-  row.append(el("strong", "small", (request.isSubagent ? request.agent || "Subagent" : "Main") + " · " + requestModelDetails(request).join("；")),
+  meta.append(el("span", "muted small", compact(tokenTotal(request.tokens)) + " Token · 首 Token " + formatFirstTokenTime(firstTokenTime(request))), el("strong", "cost small", requestCost(request)));
+  row.append(el("strong", "small", (request.isSubagent ? request.agent || "子智能体" : "主智能体") + " · " + requestModelDetails(request).join("；")),
     meta, tokenRows(request.tokens));
   const actions = el("div", "detail-actions");
   actions.append(button("复制定位信息", () => copy(locator(session, request))));
@@ -360,7 +592,7 @@ function requestRow(session: Session, request: Request): HTMLElement {
     try {
       const result = await invoke<{ prompt?: string; output?: string }>("request_detail", { platform: session.platform, sessionId: session.id, requestId: request.id });
       details.replaceChildren();
-      for (const [title, text] of [["Prompt", result.prompt], ["Output", result.output]]) {
+      for (const [title, text] of [["提示词", result.prompt], ["输出", result.output]]) {
         const heading = sectionTitle(title!);
         if (text) heading.append(button("复制", () => copy(text), "small"));
         details.append(heading, el("pre", "", text || "本地记录中未提供此内容。"));
@@ -374,137 +606,306 @@ function requestRow(session: Session, request: Request): HTMLElement {
 
 function settingsView(): HTMLElement {
   const main = el("main", "content settings");
-  main.append(button("‹ 返回面板", () => { view = "dashboard"; settingsDirty = false; render(); }, "back"),
+  main.append(button("‹ 返回面板", () => { view = "dashboard"; render(); }, "back"),
     el("h1", "", "设置"));
   if (!data) return main;
-  const settings = { ...data.settings };
-  const form = el("form", "card");
+  const settings: Settings = {
+    showZcode: false, showWorkbuddy: false, zcodeHome: "", workbuddyHome: "",
+    statisticsTimeZone: "utc", taskbarTop: "todayTokens", taskbarBottom: "weeklyRemaining",
+    taskbarSparkline: true, taskbarRotateModels: true, quotaPointer: "swallow",
+    quotaPointerPosition: "orbit", quotaLineStyle: "thin", accentColor: "#478B76", checkForUpdates: true,
+    ...data.settings,
+  };
+  const form = el("form");
+  form.noValidate = true;
   const controls = new Map<keyof Settings, HTMLInputElement | HTMLSelectElement>();
-  function field(key: keyof Settings, label: string, kind: string, options?: Array<[string, string]>) {
+  function settingsGroup(key: string, title: string, openByDefault = false) {
+    const details = el("details", "settings-group");
+    const summary = el("summary", "dash-summary");
+    summary.append(el("h2", "", title));
+    details.open = sectionOpen.get(key) ?? openByDefault;
+    details.addEventListener("toggle", () => { sectionOpen.set(key, details.open); });
+    const fields = el("div", "settings-fields");
+    details.append(summary, fields);
+    form.append(details);
+    return fields;
+  }
+  function field(key: keyof Settings, label: string, kind: "select" | "checkbox" | "text" | "color", options: Array<[string, string]> = [], parent = group) {
     const row = el("label", "field");
     const title = el("span", "", label);
     let input: HTMLInputElement | HTMLSelectElement;
     if (kind === "select") {
       input = el("select");
-      for (const [value, name] of options ?? []) {
+      for (const [value, name] of options) {
         const option = el("option", "", name); option.value = value; input.append(option);
       }
       input.value = String(settings[key]);
     } else {
       input = el("input"); input.type = kind;
-      if (kind === "checkbox") { input.checked = Boolean(settings[key]); row.classList.add("check-field"); }
-      else input.value = String(settings[key]);
-      if (kind === "text") { input.placeholder = "自动检测"; input.spellcheck = false; }
-      if (key === "refreshSeconds") { input.min = "60"; input.max = "3600"; }
-      if (key === "recentLimit") { input.min = "5"; input.max = "100"; }
+      if (kind === "checkbox") {
+        input.checked = Boolean(settings[key]);
+        row.classList.add("check-field");
+      } else {
+        input.value = String(settings[key] ?? "");
+        if (kind === "text") input.placeholder = ["syncEndpoint", "syncDeviceName"].includes(key) ? "" : "自动检测";
+        input.spellcheck = false;
+      }
     }
     input.name = key;
-    input.addEventListener("input", () => { settingsDirty = true; });
-    controls.set(key, input); row.append(title, input); form.append(row);
+    controls.set(key, input); row.append(title, input); parent.append(row);
+    return input;
   }
-  form.append(el("h2", "", "显示与刷新"));
+  function choices(values: number[], current: number, text: (value: number) => string): Array<[string, string]> {
+    const options: Array<[string, string]> = values.map(value => [String(value), text(value)]);
+    if (!values.includes(current)) options.push([String(current), "自定义 · " + text(current)]);
+    return options;
+  }
+  let group = settingsGroup("settings-display", "显示与刷新", true);
   field("theme", "主题", "select", [["system", "跟随系统"], ["dark", "深色"], ["light", "浅色"]]);
-  field("refreshSeconds", "后台刷新间隔（秒）", "number");
-  field("usesWeekdayWeeklyPacing", "周额度按工作日计算（周末不推进预期用量）", "checkbox");
-  field("recentLimit", "最近会话数量", "number");
-  field("showClaude", "显示 Claude", "checkbox");
-  field("showGrok", "显示 Grok", "checkbox");
-  field("showAntigravity", "显示 Antigravity", "checkbox");
+  field("statisticsTimeZone", "统计时区", "select", [["utc", "UTC"], ["local", "本地时区"]]);
+  field("refreshSeconds", "活动刷新间隔", "select", choices([1, 2, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600],
+    settings.refreshSeconds, value => value % 60 === 0 ? value / 60 + " 分钟" : value + " 秒"));
+  field("recentLimit", "最近会话数量", "select", choices([3, 5, 10], settings.recentLimit, value => value + " 条"));
+  field("usesWeekdayWeeklyPacing", "按工作日推进周额度基准", "checkbox");
   field("autostart", "登录 Windows 后在托盘启动", "checkbox");
-  form.append(el("h2", "", "任务栏常驻用量"));
+
+  group = settingsGroup("settings-layout", "面板布局与外观");
+  field("accentColor", "主题色", "color");
+  field("quotaPointer", "额度指针", "select", [["swallow", "折纸燕"], ["nib", "钢笔尖"]]);
+  field("quotaPointerPosition", "指针位置", "select", [["orbit", "沿外环"], ["center", "从圆心出发"]]);
+  field("quotaLineStyle", "指针线条", "select", [["thin", "细线"], ["thick", "粗线"]]);
+  const layout = sectionEditor(settings.sections ?? defaultSections);
+  group.append(el("p", "muted small", "勾选要显示的区块。用箭头或 Alt 加方向键调整顺序。"), layout.list);
+
+  group = settingsGroup("settings-platforms", "平台与数据目录", true);
+  for (const provider of platformList) {
+    const row = el("div", "platform-fields");
+    group.append(row);
+    if (provider === "codex") {
+      const caption = el("div", "platform-settings-caption");
+      caption.append(el("span", "", names[provider]), el("span", "muted small", "默认启用"));
+      row.append(caption);
+    } else {
+      field(platformSettings[provider], "显示 " + names[provider], "checkbox", [], row);
+    }
+    field((provider + "Home") as keyof Settings, names[provider] + " 数据目录", "text", [], row);
+    if (provider === "codex") field("codexBinary", "Codex 可执行文件（.exe）", "text", [], row);
+  }
+  group.append(el("p", "muted small", "留空时从对应客户端的环境变量或当前用户目录读取。"));
+
+  group = settingsGroup("settings-taskbar", "任务栏读数", true);
   field("taskbarEnabled", "在任务栏显示用量", "checkbox");
-  field("taskbarPlatform", "显示平台", "select", [["codex","Codex"],["claude","Claude"],["grok","Grok"],["antigravity","Antigravity"],["all","全部已显示的平台"]]);
-  field("taskbarPosition", "优先位置", "select", [["right","靠近通知区域"],["left","任务栏左侧空位"]]);
-  form.append(el("p", "muted small", "以透明背景和两行文字显示：上行是各平台的今日 Tokens，下行是周额度剩余。点击平台展开，再次点击收起。"));
+  const providers: Array<[string, string]> = platformList.map(provider => [provider, names[provider]]);
+  providers.push(["all", "全部已启用平台"]);
+  field("taskbarPlatform", "显示平台", "select", providers);
+  field("taskbarPosition", "优先位置", "select", [["right", "靠近通知区域"], ["left", "任务栏左侧空位"]]);
+  const top = field("taskbarTop", "上行指标", "select", taskbarMetrics);
+  const bottom = field("taskbarBottom", "下行指标", "select", taskbarMetrics);
+  function validateRows() {
+    bottom.setCustomValidity(top.value === "hidden" && bottom.value === "hidden" ? "请保留至少一行任务栏指标。" : "");
+  }
+  top.addEventListener("change", validateRows);
+  bottom.addEventListener("change", validateRows);
+  field("taskbarSparkline", "显示速率小折线", "checkbox");
+  field("taskbarRotateModels", "轮播速率模型", "checkbox");
+  group.append(el("p", "muted small", "使用默认指标时，WorkBuddy 显示剩余积分与最近生成速率。点击任务栏平台可展开或收起面板。"));
   const taskbarStatus = el("p", "muted small", "正在检查任务栏…");
-  form.append(taskbarStatus);
+  group.append(taskbarStatus);
   void invoke<{ message: string }>("get_taskbar_status").then(status => {
     if (taskbarStatus.isConnected) taskbarStatus.textContent = status.message;
   }).catch(() => { if (taskbarStatus.isConnected) taskbarStatus.textContent = "任务栏状态暂时不可用"; });
-  form.append(el("h2", "", "本地数据目录"));
-  field("codexHome", "Codex 数据目录", "text");
-  field("claudeHome", "Claude Code 数据目录", "text");
-  field("grokHome", "Grok Build 数据目录", "text");
-  field("antigravityHome", "Antigravity 数据目录", "text");
-  field("codexBinary", "Codex 可执行文件（.exe）", "text");
-  form.append(el("p", "muted small", "留空时读取客户端环境变量和当前用户目录。统计按 UTC 日期汇总。"));
-  form.append(el("h2", "", "多设备同步"));
+
+  group = settingsGroup("settings-sync", "多设备同步");
   field("syncEnabled", "同步脱敏后的活动统计", "checkbox");
   field("syncEndpoint", "HTTPS 服务地址", "text");
   field("syncDeviceName", "本机设备名称", "text");
   const tokenLabel = el("label", "field");
   const tokenInput = el("input"); tokenInput.type = "password";
   tokenInput.autocomplete = "new-password"; tokenInput.placeholder = "留空保留已保存的令牌";
-  tokenInput.addEventListener("input", () => { settingsDirty = true; });
-  tokenLabel.append(el("span", "", "设备访问令牌"), tokenInput); form.append(tokenLabel);
-  form.append(el("p", "muted small", "开启后向指定服务上传脱敏统计并下载其他设备数据。会话标题、提示词、输出和本地路径不会上传。访问令牌由 Windows DPAPI 加密保存。"),
+  tokenLabel.append(el("span", "", "设备访问令牌"), tokenInput);
+  group.append(tokenLabel, el("p", "muted small", "同步服务接收脱敏后的活动统计。访问令牌由 Windows DPAPI 加密保存。"),
     el("p", "muted small", data.syncStatus));
-  form.append(el("h2", "", "Codex Memory"));
-  field("memoryEnabled", "接收本机 Memory 指标", "checkbox");
-  form.append(el("p", "muted small", "接收地址：http://127.0.0.1:4318/v1/metrics。需要在 Codex 中配置 OTLP/HTTP JSON 指标导出；只记录启用后的 Memory 指标。"),
+
+  group = settingsGroup("settings-pricing", "自定义价格");
+  const pricing = pricingEditor(settings.customPricing ?? [], data.snapshot?.pricingModels ?? []);
+  group.append(pricing.content);
+
+  group = settingsGroup("settings-memory", "Codex 记忆用量");
+  field("memoryEnabled", "接收本机记忆用量指标", "checkbox");
+  group.append(el("p", "muted small", "在 Codex 配置 OTLP/HTTP JSON 指标导出，接收地址为 http://127.0.0.1:4318/v1/metrics。"),
     el("p", "muted small", data.memoryStatus));
+  group = settingsGroup("settings-updates", "软件更新");
+  field("checkForUpdates", "自动检查更新", "checkbox");
+  const check = button("检查更新", async () => {
+    check.disabled = true;
+    try { await invoke("check_for_updates"); }
+    finally { check.disabled = false; }
+  }, "small");
+  const updateStatus = el("p", "muted small");
+  updateStatus.dataset.updateStatus = "";
+  updateStatus.setAttribute("role", "status");
+  const updateRelease = el("div");
+  updateRelease.dataset.updateRelease = "";
+  group.append(check, updateStatus, updateRelease);
+
   const save = el("button", "primary", "保存设置"); save.type = "submit";
   form.append(save);
   form.addEventListener("submit", async event => {
-    event.preventDefault(); save.disabled = true; save.textContent = "保存中…";
+    event.preventDefault();
+    validateRows();
+    if (!bottom.validity.valid) {
+      bottom.closest("details")!.open = true;
+      bottom.reportValidity();
+      return;
+    }
+    const customPricing = pricing.collect();
+    if (!customPricing) {
+      pricing.content.closest("details")!.open = true;
+      pricing.collect();
+      return;
+    }
+    save.disabled = true;
+    save.textContent = "保存中…";
     try {
+      const submitted = { ...data!.settings, customPricing, sections: layout.sections() };
       for (const [key, control] of controls) {
         const value = control instanceof HTMLInputElement && control.type === "checkbox" ? control.checked
           : typeof settings[key] === "number" ? Number(control.value) : control.value.trim();
-        Object.assign(settings, { [key]: value });
+        Object.assign(submitted, { [key]: value });
       }
-      await invoke("save_settings", { settings, syncToken: tokenInput.value || null });
+      await invoke("save_settings", { settings: submitted, syncToken: tokenInput.value || null });
       tokenInput.value = "";
-      settingsDirty = false; view = "dashboard"; render(); notify("设置已保存");
-    } catch (error) { notify(error); save.disabled = false; save.textContent = "保存设置"; }
+      view = "dashboard"; render(); notify("设置已保存");
+    } catch (error) {
+      notify(error);
+      save.disabled = false;
+      save.textContent = "保存设置";
+    }
   });
   main.append(form);
   return main;
 }
-function footer(): HTMLElement {
-  const footer = el("footer", "statusbar");
-  const status = el("span", "muted small", data?.refreshing ? "正在刷新…" : age(data?.snapshot?.generatedAtMs));
-  status.setAttribute("role", "status");
-  const refresh = button("↻  刷新", () => invoke("refresh_dashboard"), "refresh");
-  refresh.disabled = data?.refreshing ?? true;
-  footer.append(status, refresh); return footer;
+
+function renderFooter() {
+  const status = data?.refreshing ? "正在刷新…" : age(data?.snapshot?.generatedAtMs);
+  if (footerStatus.textContent !== status) footerStatus.textContent = status;
+  refreshButton.disabled = data?.refreshing ?? true;
 }
+const footer = el("footer", "statusbar");
+const footerStatus = el("span", "muted small");
+footerStatus.setAttribute("role", "status");
+const refreshButton = button("↻  刷新", () => invoke("refresh_dashboard"), "refresh");
+footer.append(footerStatus, refreshButton);
+
+function reconcilePanels(main: HTMLElement, panels: HTMLElement[]) {
+  const existing = new Map(Array.from(main.children, child => [(child as HTMLElement).dataset.panel, child as HTMLElement]));
+  const wanted = new Set(panels.map(panel => panel.dataset.panel));
+  for (const [id, node] of existing) if (!wanted.has(id)) node.remove();
+  panels.forEach((candidate, index) => {
+    const prior = existing.get(candidate.dataset.panel);
+    let node = candidate;
+    const focus = document.activeElement instanceof HTMLElement && prior?.contains(document.activeElement)
+      ? document.activeElement.dataset.focusId : undefined;
+    if (prior?.matches(".device-scope") && focus === "scope") {
+      // Native select popups close if their owner element is replaced.
+      const label = prior.querySelector("span");
+      if (label) label.textContent = candidate.querySelector("span")?.textContent ?? "";
+      node = prior;
+    } else if (prior && (prior === candidate || prior.isEqualNode(candidate))) {
+      node = prior;
+    } else if (prior) {
+      if (prior instanceof HTMLDetailsElement && node instanceof HTMLDetailsElement) node.open = prior.open;
+      for (const nested of node.querySelectorAll<HTMLDetailsElement>("details[data-panel-state]")) {
+        const old = prior.querySelector<HTMLDetailsElement>("details[data-panel-state='" + nested.dataset.panelState + "']");
+        if (old) nested.open = old.open;
+      }
+      prior.replaceWith(node);
+      if (focus) {
+        const target = Array.from(node.querySelectorAll<HTMLElement>("[data-focus-id]"))
+          .find(control => control.dataset.focusId === focus);
+        target?.focus({ preventScroll: true });
+      }
+    }
+    if (main.children[index] !== node) main.insertBefore(node, main.children[index] ?? null);
+  });
+}
+
 function render() {
-  if ((platform === "claude" && !data?.settings.showClaude) || (platform === "grok" && !data?.settings.showGrok) || (platform === "antigravity" && !data?.settings.showAntigravity)) platform = "codex";
+  if (!enabledPlatforms(data?.settings).includes(platform)) platform = "codex";
   document.documentElement.dataset.theme = data?.settings.theme ?? "system";
   document.documentElement.dataset.provider = platform;
-  const content = document.querySelector("main");
-  const scroll = content?.scrollTop ?? 0;
-  app.replaceChildren(header(), view === "settings" ? settingsView() : view === "session" ? sessionView() : dashboard(), footer());
-  if (view === "dashboard") document.querySelector("main")?.scrollTo(0, scroll);
+  const accent = data?.settings.accentColor;
+  if (accent && /^#[a-f0-9]{6}$/i.test(accent)) document.documentElement.style.setProperty("--accent", accent);
+  else document.documentElement.style.removeProperty("--accent");
+  const current = app.querySelector("main");
+  const changingPage = renderedView !== view || renderedPlatform !== platform || !current;
+  if (changingPage && current && renderedView && renderedPlatform) {
+    scrollPositions.set(renderedView + ":" + renderedPlatform, current.scrollTop);
+  }
+  if (!app.firstChild) app.append(header(), footer);
+  const settingsReady = view === "settings" && data && !current?.querySelector("form");
+  if (view === "dashboard") {
+    const main = renderedView === "dashboard" && current ? current : el("main", "content dashboard");
+    reconcilePanels(main, dashboard());
+    if (main !== current) {
+      current?.remove();
+      app.insertBefore(main, footer);
+    }
+  } else if (changingPage || settingsReady) {
+    const main = view === "settings" ? settingsView() : view === "session" ? sessionView() : sessionsView();
+    current?.remove();
+    app.insertBefore(main, footer);
+  }
+  if (changingPage) {
+    const next = app.querySelector("main");
+    next?.scrollTo(0, view === "session" ? 0 : scrollPositions.get(view + ":" + platform) ?? 0);
+    if (view !== "session" && renderedView === "session" && selectedSession) {
+      Array.from(next?.querySelectorAll<HTMLElement>(".session-row") ?? [])
+        .find(row => row.dataset.focusId === selectedSession)?.focus({ preventScroll: true });
+    }
+  }
+  renderedView = view;
+  renderedPlatform = platform;
+  renderFooter();
+  if (view === "settings") updateSettingsStatus();
 }
+
 function update(next: Dashboard) {
+  dashboardGeneration++;
   data = next;
   allDevices = next.settings.syncEnabled && (next.settings.syncAllDevices ?? true);
-  if (view === "settings" && settingsDirty || view === "session") {
-    document.querySelector("footer")?.replaceWith(footer()); return;
+  if (view === "dashboard" || view === "settings" && !app.querySelector("form")) render();
+  else {
+    renderFooter();
+    if (view === "settings") updateSettingsStatus();
   }
-  render();
 }
 window.addEventListener("keydown", event => {
   if (event.ctrlKey && event.key.toLowerCase() === "r") { event.preventDefault(); void invoke("refresh_dashboard"); }
   if (event.ctrlKey && event.key === ",") { event.preventDefault(); view = "settings"; render(); }
   if (event.key === "Escape") {
-    if (view !== "dashboard") { view = "dashboard"; settingsDirty = false; render(); }
+    if (view !== "dashboard") { view = view === "session" ? sessionReturnView : "dashboard"; render(); }
     else void getCurrentWindow().hide();
   }
 });
 render();
 async function start() {
   await listen<Dashboard>("dashboard-updated", event => update(event.payload));
-  await listen("open-settings", () => { view = "settings"; settingsDirty = false; render(); });
+  await listen("open-settings", () => { view = "settings"; render(); });
   await listen<Platform>("open-platform", event => {
-    platform = event.payload; view = "dashboard"; settingsDirty = false; allDevices = !!data?.settings.syncEnabled && (data.settings.syncAllDevices ?? true); render();
+    platform = event.payload; view = "dashboard"; allDevices = !!data?.settings.syncEnabled && (data.settings.syncAllDevices ?? true); render();
   });
-  await listen("panel-opened", () => {
+  async function readDashboard() {
+    const generation = dashboardGeneration;
+    const current = await invoke<Dashboard>("get_dashboard");
+    if (generation === dashboardGeneration) update(current);
+  }
+  await listen("panel-opened", async () => {
+    await readDashboard().catch(notify);
     if (!data?.refreshing && (!data?.snapshot || Date.now() - data.snapshot.generatedAtMs > 60000)) void invoke("refresh_dashboard");
   });
   platform = await invoke<Platform>("get_active_platform");
-  update(await invoke<Dashboard>("get_dashboard"));
+  await readDashboard();
+  if (data) render();
 }
 void start().catch(error => { app.append(el("p", "notice error", "应用初始化失败：" + String(error))); });

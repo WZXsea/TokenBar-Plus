@@ -296,6 +296,17 @@ fn parse_rollout(path: &Path) -> Vec<UnifiedMessage> {
         .collect()
 }
 fn cache_path(options: &LocalParseOptions) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // --home-dir is isolated from the user's live cache, including in replay tests.
+        let local = if let Some(home) = &options.home_dir {
+            PathBuf::from(home).join("AppData/Local")
+        } else {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        };
+        return Some(local.join("com.wuruoye.tokenbar.windows/Cache/zcode-rollouts-v1.json"));
+    }
+    #[cfg(not(windows))]
     options
         .home_dir
         .as_ref()

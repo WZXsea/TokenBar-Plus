@@ -11,7 +11,7 @@ use crate::usage::{CostSource, ServiceTier, TokenBreakdown, TokenCostBreakdown, 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const PER_MILLION: f64 = 1_000_000.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum OverrideTier {
     Any,
@@ -19,9 +19,9 @@ enum OverrideTier {
     Fast,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PriceOverride {
+pub struct PriceOverride {
     id: String,
     platform: String,
     #[serde(rename = "modelID")]

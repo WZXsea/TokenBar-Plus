@@ -1,6 +1,9 @@
 //! Native taskbar buttons. Only our own windows are created, moved and destroyed.
 //! Explorer's task buttons and notification area are never resized.
 use crate::Dashboard;
+mod model;
+use model::{model, Model};
+pub(crate) use model::{Reading, Tone};
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -21,26 +24,15 @@ impl Rect {
     pub fn height(self) -> i32 {
         self.bottom - self.top
     }
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
     fn intersects(self, other: Self) -> bool {
         self.left < other.right
             && self.right > other.left
             && self.top < other.bottom
             && self.bottom > other.top
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Segment {
-    pub platform: String,
-    pub title: String,
-    pub today: String,
-    pub quota: String,
-    pub stale: bool,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Model {
-    enabled: bool,
-    left: bool,
-    segments: Vec<Segment>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,14 +42,14 @@ pub struct Status {
     pub rect: Option<Rect>,
     pub taskbar_rect: Option<Rect>,
     pub segment_count: usize,
+    pub platforms: Vec<&'static str>,
     pub painted: bool,
 }
 struct Shared {
-    model: RwLock<Model>,
+    model: RwLock<Arc<Model>>,
     status: RwLock<Status>,
     manager: AtomicUsize,
     layout: RwLock<Option<Layout>>,
-    paint_mask: AtomicUsize,
 }
 #[derive(Clone)]
 struct Layout {
@@ -70,11 +62,10 @@ pub struct Controller(Arc<Shared>);
 impl Controller {
     pub fn new() -> Self {
         Self(Arc::new(Shared {
-            model: RwLock::new(Model::default()),
+            model: RwLock::new(Arc::new(Model::default())),
             status: RwLock::new(Status::default()),
             manager: AtomicUsize::new(0),
             layout: RwLock::new(None),
-            paint_mask: AtomicUsize::new(0),
         }))
     }
     pub fn start(&self, app: tauri::AppHandle) {
@@ -84,7 +75,17 @@ impl Controller {
         let _ = app;
     }
     pub fn update(&self, dashboard: &Dashboard) {
-        *self.0.model.write().unwrap_or_else(|e| e.into_inner()) = model(dashboard);
+        let next = model(dashboard);
+        let mut previous = self.0.model.write().unwrap_or_else(|e| e.into_inner());
+        if **previous == next {
+            return;
+        }
+        let hidden = next.segments.is_empty();
+        *previous = Arc::new(next);
+        drop(previous);
+        if hidden {
+            *self.0.layout.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         #[cfg(windows)]
         native::wake(self.0.manager.load(Ordering::Acquire));
     }
@@ -98,9 +99,12 @@ impl Controller {
     fn set_status(&self, value: Status) {
         let mut previous = self.0.status.write().unwrap_or_else(|e| e.into_inner());
         if previous.attached != value.attached || previous.message != value.message {
-            crate::diagnostics::record("taskbar-state", serde_json::json!({
-                "attached":value.attached, "painted":value.painted, "message":value.message,
-            }));
+            crate::diagnostics::record(
+                "taskbar-state",
+                serde_json::json!({
+                    "attached":value.attached, "painted":value.painted, "message":value.message,
+                }),
+            );
         }
         *previous = value;
     }
@@ -123,57 +127,6 @@ impl Controller {
         native::test_click(self.0.manager.load(Ordering::Acquire), index);
     }
 }
-fn compact(value: i64) -> String {
-    match value {
-        v if v >= 1_000_000_000 => format!("{:.0}B", v as f64 / 1_000_000_000.0),
-        v if v >= 1_000_000 => format!("{:.0}M", v as f64 / 1_000_000.0),
-        v if v >= 1_000 => format!("{:.0}K", v as f64 / 1_000.0),
-        v => v.max(0).to_string(),
-    }
-}
-fn model(dashboard: &Dashboard) -> Model {
-    let settings = &dashboard.settings;
-    let platforms = [
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-        ("grok", "Grok"),
-        ("antigravity", "Antigravity"),
-    ];
-    let segments = platforms
-        .into_iter()
-        .filter(|(platform, _)| {
-            if settings.taskbar_platform != "all" {
-                return *platform == settings.taskbar_platform;
-            }
-            *platform == "codex"
-                || (*platform == "claude" && settings.show_claude)
-                || (*platform == "grok" && settings.show_grok)
-                || (*platform == "antigravity" && settings.show_antigravity)
-        })
-        .map(|(platform, title)| {
-            let today = crate::sync::displayed_today(dashboard, platform).map(compact).unwrap_or_else(|| "—".into());
-            let quota = dashboard.quotas.get(platform);
-            let weekly = quota
-                .and_then(|q| q.weekly.as_ref())
-                .map(|w| format!("{:.0}%", (100.0 - w.used_percent).clamp(0.0, 100.0).round()))
-                .unwrap_or_else(|| "—".into());
-            Segment {
-                platform: platform.into(),
-                title: title.into(),
-                today,
-                quota: weekly,
-                stale: (dashboard.error.is_some() && dashboard.snapshot.is_some())
-                    || quota.is_some_and(|q| q.error.is_some() && q.weekly.is_some()),
-            }
-        })
-        .collect();
-    Model {
-        enabled: settings.taskbar_enabled,
-        left: settings.taskbar_position == "left",
-        segments,
-    }
-}
-
 /// Find a free interval without covering task buttons, widgets or the tray.
 fn free_slot(
     start: i32,
@@ -213,6 +166,126 @@ fn free_slot(
     })?;
     let width = desired.min(gap.1 - gap.0);
     Some((if left { gap.0 } else { gap.1 - width }, width))
+}
+
+const COLUMN_NORMAL: i32 = 156;
+const COLUMN_COMPACT: i32 = 112;
+pub(crate) const CHART_WIDTH: i32 = 36;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub(crate) area: Rect,
+    vertical: bool,
+    count: usize,
+    column_width: i32,
+    gap: i32,
+    pub(crate) chart: bool,
+    pub(crate) compact: bool,
+    pub(crate) dpi: u32,
+}
+
+impl Placement {
+    pub(crate) fn column(&self, index: usize) -> Rect {
+        if self.vertical {
+            let height = self.area.height() / self.count as i32;
+            let top = index as i32 * height;
+            Rect {
+                left: 0,
+                top,
+                right: self.area.width(),
+                bottom: top + height,
+            }
+        } else {
+            let left = index as i32 * (self.column_width + self.gap);
+            let gap = if index + 1 < self.count { self.gap } else { 0 };
+            Rect {
+                left,
+                top: 0,
+                right: left + self.column_width + gap,
+                bottom: self.area.height(),
+            }
+        }
+    }
+}
+
+fn place_segments(
+    bounds: Rect,
+    occupied: &[Rect],
+    count: usize,
+    left: bool,
+    sparkline: bool,
+    dpi: u32,
+) -> Option<Placement> {
+    let px = |value: i32| ((value as i64 * dpi as i64) / 96) as i32;
+    let vertical = bounds.height() > bounds.width();
+    let intervals: Vec<_> = occupied
+        .iter()
+        .map(|r| {
+            if vertical {
+                (r.top, r.bottom)
+            } else {
+                (r.left, r.right)
+            }
+        })
+        .collect();
+    let (start, end) = if vertical {
+        (bounds.top + px(4), bounds.bottom - px(4))
+    } else {
+        (bounds.left + px(8), bounds.right - px(8))
+    };
+    let compact_vertical = vertical && bounds.width() < px(COLUMN_NORMAL);
+    let chart_fits = sparkline && (!vertical || bounds.width() >= px(COLUMN_NORMAL + CHART_WIDTH));
+    let try_place = |count: usize, column_width: i32, compact: bool, chart: bool| {
+        let gap = if vertical { 0 } else { px(7) };
+        let column_width = px(column_width + if chart { CHART_WIDTH } else { 0 });
+        let height = px(32);
+        let extent = if vertical {
+            height * count as i32
+        } else {
+            column_width * count as i32 + gap * (count as i32 - 1)
+        };
+        let (position, extent) = free_slot(start, end, &intervals, extent, extent, left)?;
+        let area = if vertical {
+            Rect {
+                left: bounds.left + px(2),
+                right: bounds.right - px(2),
+                top: position,
+                bottom: position + extent,
+            }
+        } else {
+            let height = height.min(bounds.height());
+            let top = bounds.top + (bounds.height() - height) / 2;
+            Rect {
+                left: position,
+                right: position + extent,
+                top,
+                bottom: top + height,
+            }
+        };
+        Some(Placement {
+            area,
+            vertical,
+            count,
+            column_width,
+            gap,
+            chart,
+            compact,
+            dpi,
+        })
+    };
+    if chart_fits {
+        if let Some(placement) = try_place(count, COLUMN_NORMAL, false, true) {
+            return Some(placement);
+        }
+    }
+    if !compact_vertical {
+        if let Some(placement) = try_place(count, COLUMN_NORMAL, false, false) {
+            return Some(placement);
+        }
+    }
+    (1..=count)
+        .rev()
+        .find_map(|count| try_place(count, COLUMN_COMPACT, true, false))
 }
 
 pub fn panel_position(anchor: Rect, work: Rect, width: i32, height: i32) -> (i32, i32) {
@@ -264,10 +337,14 @@ fn foreign_window_obstacle(
 
 #[cfg(windows)]
 mod native {
+    use super::model::Rotation;
     use super::*;
     use std::{
+        cell::RefCell,
+        collections::BTreeMap,
         mem::{size_of, zeroed},
         ptr::{null, null_mut},
+        time::Instant,
     };
     use windows::Win32::{
         System::Com::{
@@ -293,7 +370,9 @@ mod native {
     const UPDATE: u32 = WM_APP + 20;
     #[cfg(feature = "ui-test")]
     const TEST_CLICK: u32 = WM_APP + 21;
+    const WHEEL_STEP: u32 = WM_APP + 22;
     const TIMER: usize = 41;
+    const SPEED_TIMER: usize = 42;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -338,8 +417,15 @@ mod native {
                     parent: null_mut(),
                     buttons: vec![],
                     host_context: None,
-                    last_model: Model::default(),
-                    last_rect: None,
+                    manager: null_mut(),
+                    placed_model: Arc::new(Model::default()),
+                    placement: None,
+                    visible_indices: Vec::new(),
+                    readings: Vec::new(),
+                    rotations: BTreeMap::new(),
+                    started: Instant::now(),
+                    speed_timer: false,
+                    painted: false,
                     light: true,
                 });
                 let pointer: *mut Native = &mut *context;
@@ -367,6 +453,7 @@ mod native {
                         .0
                         .manager
                         .store(manager as usize, Ordering::Release);
+                    context.manager = manager;
                     start_layout_worker(controller.clone());
                     SetTimer(manager, TIMER, 1500, None);
                     PostMessageW(manager, UPDATE, 0, 0);
@@ -400,6 +487,17 @@ mod native {
                 let automation: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
                 while controller.0.manager.load(Ordering::Acquire) != 0 {
+                    if controller
+                        .0
+                        .model
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .segments
+                        .is_empty()
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        continue;
+                    }
                     let parent = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
                     let layout = automation.as_ref().and_then(|automation| {
                         let bounds = window_rect(parent)?;
@@ -467,13 +565,21 @@ mod native {
         parent: HWND,
         buttons: Vec<HWND>,
         host_context: Option<Box<Host>>,
-        last_model: Model,
-        last_rect: Option<Rect>,
+        manager: HWND,
+        placed_model: Arc<Model>,
+        placement: Option<Placement>,
+        visible_indices: Vec<usize>,
+        readings: Vec<Reading>,
+        rotations: BTreeMap<&'static str, Rotation>,
+        started: Instant,
+        speed_timer: bool,
+        painted: bool,
         light: bool,
     }
     struct Host {
-        controller: Controller,
+        manager: HWND,
         app: tauri::AppHandle,
+        bindings: RefCell<Vec<(HWND, &'static str)>>,
     }
     unsafe fn foreign_windows(taskbar: HWND, bounds: Rect, padding: i32) -> Vec<Rect> {
         struct Probe {
@@ -532,8 +638,11 @@ mod native {
             self.host_context = None;
             self.host = null_mut();
             self.buttons.clear();
-            self.last_rect = None;
-            self.controller.0.paint_mask.store(0, Ordering::Release);
+            self.placement = None;
+            self.visible_indices.clear();
+            self.readings.clear();
+            self.painted = false;
+            self.set_speed_timer(false);
         }
         unsafe fn occupied(
             automation: &IUIAutomation,
@@ -627,10 +736,15 @@ mod native {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if !model.enabled {
+            if model.segments.is_empty() {
                 self.destroy_host();
                 self.controller.set_status(Status {
-                    message: "任务栏用量已关闭".into(),
+                    message: if model.enabled {
+                        "任务栏摘要已隐藏"
+                    } else {
+                        "任务栏用量已关闭"
+                    }
+                    .into(),
                     ..Default::default()
                 });
                 return;
@@ -647,7 +761,6 @@ mod native {
             };
             let dpi = GetDpiForWindow(parent).max(96);
             let px = |value: i32| ((value as i64 * dpi as i64) / 96) as i32;
-            let vertical = bounds.height() > bounds.width();
             let layout = self
                 .controller
                 .0
@@ -669,72 +782,31 @@ mod native {
             // Recheck custom windows immediately before placement instead of
             // waiting for the accessibility snapshot to catch up.
             occupied.extend(foreign_windows(parent, bounds, px(8)));
-            let count = model.segments.len().max(1) as i32;
-            let widths: Vec<i32> = model
-                .segments
-                .iter()
-                .map(|s| crate::taskbar_render::label_width(s, dpi))
-                .collect();
-            let total_width = widths.iter().sum::<i32>() + px(7) * (count - 1);
-            let intervals: Vec<_> = occupied
-                .iter()
-                .map(|r| {
-                    if vertical {
-                        (r.top, r.bottom)
-                    } else {
-                        (r.left, r.right)
-                    }
-                })
-                .collect();
-            let (start, end, desired, minimum) = if vertical {
-                (
-                    bounds.top + px(4),
-                    bounds.bottom - px(4),
-                    px(32) * count,
-                    px(32) * count,
-                )
-            } else {
-                (
-                    bounds.left + px(8),
-                    bounds.right - px(8),
-                    total_width,
-                    total_width,
-                )
-            };
-            let Some((position, extent)) =
-                free_slot(start, end, &intervals, desired, minimum, model.left)
-            else {
+            let Some(placement) = place_segments(
+                bounds,
+                &occupied,
+                model.segments.len(),
+                model.left,
+                model.sparkline,
+                dpi,
+            ) else {
                 self.destroy_host();
                 self.controller.set_status(Status {
-                    message: "任务栏空位不足，可减少显示平台；托盘图标仍可打开面板。".into(),
+                    message: "任务栏空位不足，可通过托盘图标打开面板。".into(),
                     taskbar_rect: Some(bounds),
                     ..Default::default()
                 });
                 return;
             };
-            let area = if vertical {
-                Rect {
-                    left: bounds.left + px(2),
-                    right: bounds.right - px(2),
-                    top: position,
-                    bottom: position + extent,
-                }
-            } else {
-                let height = px(32).min(bounds.height());
-                Rect {
-                    left: position,
-                    right: position + extent,
-                    top: bounds.bottom - (bounds.height() + height) / 2,
-                    bottom: bounds.bottom - (bounds.height() - height) / 2,
-                }
-            };
+            let area = placement.area;
             if !self.own_host() || parent != self.parent {
                 self.destroy_host();
                 // Match Explorer's DPI context before creating a cross-process child.
                 SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
                 let mut context = Box::new(Host {
-                    controller: self.controller.clone(),
+                    manager: self.manager,
                     app: self.app.clone(),
+                    bindings: RefCell::new(Vec::new()),
                 });
                 let pointer: *mut Host = &mut *context;
                 self.host_context = Some(context);
@@ -774,24 +846,29 @@ mod native {
                 }
                 self.parent = parent;
             }
-            let rebuild = self.buttons.len() != model.segments.len()
-                || self
-                    .last_model
-                    .segments
-                    .iter()
-                    .map(|s| &s.platform)
-                    .ne(model.segments.iter().map(|s| &s.platform));
+            let visible_indices =
+                model.visible_indices(placement.count, chrono::Utc::now().timestamp_millis());
+            let segments = visible_indices.iter().map(|index| &model.segments[*index]);
+            let Some(context) = self.host_context.as_ref() else {
+                return;
+            };
+            let rebuild = context
+                .bindings
+                .borrow()
+                .iter()
+                .map(|(_, platform)| *platform)
+                .ne(segments.clone().map(|segment| segment.platform));
             if rebuild {
-                self.controller.0.paint_mask.store(0, Ordering::Release);
+                context.bindings.borrow_mut().clear();
                 for button in self.buttons.drain(..) {
                     DestroyWindow(button);
                 }
-                for (index, _) in model.segments.iter().enumerate() {
+                for (index, segment) in segments.enumerate() {
                     let button = CreateWindowExW(
                         0,
                         wide("BUTTON").as_ptr(),
                         wide("TokenBar").as_ptr(),
-                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                         0,
                         0,
                         1,
@@ -810,121 +887,146 @@ mod native {
                         return;
                     }
                     self.buttons.push(button);
+                    context
+                        .bindings
+                        .borrow_mut()
+                        .push((button, segment.platform));
                 }
+                self.readings.clear();
             }
-            let mut origin = POINT {
-                x: area.left,
-                y: area.top,
-            };
-            ScreenToClient(parent, &mut origin);
-            SetWindowPos(
-                self.host,
-                if self.last_rect.is_none() {
-                    HWND_TOP
-                } else {
-                    null_mut()
-                },
-                origin.x,
-                origin.y,
-                area.width(),
-                area.height(),
-                SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW
-                    | if self.last_rect.is_some() {
-                        SWP_NOZORDER
-                    } else {
-                        0
-                    },
-            );
-            let light = light_theme();
-            for (index, (button, segment)) in self.buttons.iter().zip(&model.segments).enumerate() {
-                let (x, y, w, h) = if vertical {
-                    (
-                        0,
-                        index as i32 * area.height() / count,
-                        area.width(),
-                        area.height() / count,
-                    )
-                } else {
-                    (
-                        widths[..index].iter().sum::<i32>() + px(7) * index as i32,
-                        0,
-                        widths[index] + if index + 1 < widths.len() { px(7) } else { 0 },
-                        area.height(),
-                    )
+            let moved = self.placement != Some(placement) || window_rect(self.host) != Some(area);
+            if moved {
+                let mut origin = POINT {
+                    x: area.left,
+                    y: area.top,
                 };
+                ScreenToClient(parent, &mut origin);
                 SetWindowPos(
-                    *button,
-                    null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
+                    self.host,
+                    if self.placement.is_none() {
+                        HWND_TOP
+                    } else {
+                        null_mut()
+                    },
+                    origin.x,
+                    origin.y,
+                    area.width(),
+                    area.height(),
+                    SWP_NOACTIVATE
+                        | SWP_SHOWWINDOW
+                        | if self.placement.is_some() {
+                            SWP_NOZORDER
+                        } else {
+                            0
+                        },
                 );
-                if rebuild || model != self.last_model {
-                    SetWindowTextW(
+            }
+            if rebuild || moved {
+                for (index, button) in self.buttons.iter().enumerate() {
+                    let column = placement.column(index);
+                    SetWindowPos(
                         *button,
-                        wide(&format!(
-                            "{} 今日 {} tokens，周额度剩余 {}{}；点击展开",
-                            segment.title,
-                            segment.today,
-                            segment.quota,
-                            if segment.stale {
-                                "（上次结果）"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .as_ptr(),
+                        null_mut(),
+                        column.left,
+                        column.top,
+                        column.width(),
+                        column.height(),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
-                if rebuild
-                    || model != self.last_model
-                    || self.last_rect != Some(area)
-                    || self.light != light
-                {
-                    InvalidateRect(*button, null(), 0);
-                }
             }
-            if rebuild
-                || model != self.last_model
-                || self.last_rect != Some(area)
-                || self.light != light
-                || self.controller.0.paint_mask.load(Ordering::Acquire) != (1 << count) - 1
-            {
-                let painted = crate::taskbar_render::render(
-                    self.host,
-                    &model.segments,
-                    &widths,
-                    area,
-                    vertical,
-                    dpi,
-                    light,
-                );
-                self.controller.0.paint_mask.store(
-                    if painted { (1 << count) - 1 } else { 0 },
-                    Ordering::Release,
-                );
-            }
+            let light = light_theme();
+            let repaint = rebuild || moved || self.light != light;
             self.light = light;
-            self.last_model = model;
-            self.last_rect = Some(area);
-            let painted = self.controller.0.paint_mask.load(Ordering::Acquire) & ((1 << count) - 1)
-                == (1 << count) - 1;
+            self.placed_model = model;
+            self.placement = Some(placement);
+            self.visible_indices = visible_indices;
+            self.draw(repaint, None);
             self.controller.set_status(Status {
-                attached: painted && IsWindowVisible(self.host) != 0,
-                message: if painted {
-                    "任务栏用量已显示"
-                } else {
+                attached: self.painted && IsWindowVisible(self.host) != 0,
+                message: if !self.painted {
                     "任务栏区域正在绘制"
+                } else if placement.count < self.placed_model.segments.len() {
+                    "任务栏已显示部分平台，可通过托盘图标查看其余平台"
+                } else {
+                    "任务栏用量已显示"
                 }
                 .into(),
                 rect: window_rect(self.host),
                 taskbar_rect: Some(bounds),
-                segment_count: count as usize,
-                painted,
+                segment_count: placement.count,
+                platforms: self
+                    .visible_indices
+                    .iter()
+                    .map(|index| self.placed_model.segments[*index].platform)
+                    .collect(),
+                painted: self.painted,
             });
+        }
+
+        unsafe fn set_speed_timer(&mut self, enabled: bool) {
+            if self.speed_timer == enabled {
+                return;
+            }
+            self.speed_timer = enabled;
+            if enabled {
+                SetTimer(self.manager, SPEED_TIMER, 250, None);
+            } else {
+                KillTimer(self.manager, SPEED_TIMER);
+            }
+        }
+
+        unsafe fn draw(&mut self, repaint: bool, wheel: Option<(usize, i32)>) {
+            let Some(placement) = self.placement else {
+                return;
+            };
+            if !self.own_host() || IsWindowVisible(self.host) == 0 {
+                self.set_speed_timer(false);
+                return;
+            }
+            let wall_ms = chrono::Utc::now().timestamp_millis();
+            let tick_ms = self.started.elapsed().as_millis() as u64;
+            let mut pointer = POINT { x: 0, y: 0 };
+            let hovered =
+                GetCursorPos(&mut pointer) != 0 && placement.area.contains(pointer.x, pointer.y);
+            let mut animate = false;
+            let readings: Vec<_> = self
+                .visible_indices
+                .iter()
+                .enumerate()
+                .map(|(index, segment)| {
+                    let segment = &self.placed_model.segments[*segment];
+                    animate |= segment.needs_timer(wall_ms, placement.chart);
+                    let step = wheel
+                        .filter(|(column, _)| *column == index)
+                        .map_or(0, |(_, step)| step);
+                    segment.reading(
+                        self.rotations.entry(segment.platform).or_default(),
+                        wall_ms,
+                        tick_ms,
+                        hovered,
+                        step,
+                        placement.chart,
+                    )
+                })
+                .collect();
+            self.set_speed_timer(animate);
+            if !repaint && self.painted && readings == self.readings {
+                return;
+            }
+            for (index, (button, reading)) in self.buttons.iter().zip(&readings).enumerate() {
+                if self
+                    .readings
+                    .get(index)
+                    .map(|previous| &previous.accessible_name)
+                    != Some(&reading.accessible_name)
+                {
+                    SetWindowTextW(*button, wide(&reading.accessible_name).as_ptr());
+                }
+            }
+            self.painted =
+                crate::taskbar_render::render(self.host, &readings, placement, self.light);
+            self.readings = readings;
         }
     }
     unsafe extern "system" fn manager_proc(
@@ -949,6 +1051,21 @@ mod native {
                     );
                     if let Some(&button) = native.buttons.get(w) {
                         SendMessageW(button, BM_CLICK, 0, 0);
+                    }
+                    return 0;
+                }
+                WM_TIMER if w == SPEED_TIMER => {
+                    (*pointer).draw(false, None);
+                    return 0;
+                }
+                WHEEL_STEP => {
+                    let native = &mut *pointer;
+                    if let Some(index) = native
+                        .buttons
+                        .iter()
+                        .position(|button| *button == w as HWND)
+                    {
+                        native.draw(false, Some((index, l as i32)));
                     }
                     return 0;
                 }
@@ -991,23 +1108,30 @@ mod native {
                     #[cfg(feature = "ui-test")]
                     eprintln!("native BN_CLICKED: id={} hwnd={l}", w & 0xffff);
                     let index = (w & 0xffff).saturating_sub(100);
-                    let model = host
-                        .controller
-                        .0
-                        .model
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(segment) = model.segments.get(index) {
-                        if let Some(area) = window_rect(l as HWND) {
-                            let platform = segment.platform.clone();
-                            let app = host.app.clone();
-                            let _ = host.app.run_on_main_thread(move || {
-                                crate::toggle_panel(&app, &platform, area)
-                            });
-                        }
+                    let platform = host
+                        .bindings
+                        .borrow()
+                        .get(index)
+                        .filter(|(button, _)| *button == l as HWND)
+                        .map(|(_, platform)| *platform);
+                    if let Some((platform, area)) = platform.zip(window_rect(l as HWND)) {
+                        let app = host.app.clone();
+                        let _ = host
+                            .app
+                            .run_on_main_thread(move || crate::toggle_panel(&app, platform, area));
                     }
                     return 0;
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    let x = l as i16 as i32;
+                    let y = (l >> 16) as i16 as i32;
+                    let step = ((w >> 16) as i16 as i32).signum();
+                    if let Some((button, _)) = host.bindings.borrow().iter().find(|(button, _)| {
+                        window_rect(*button).is_some_and(|area| area.contains(x, y))
+                    }) {
+                        PostMessageW(host.manager, WHEEL_STEP, *button as WPARAM, step as LPARAM);
+                        return 0;
+                    }
                 }
                 WM_NCDESTROY => {
                     crate::diagnostics::record("taskbar-host-destroyed", serde_json::json!({}));
@@ -1147,48 +1271,54 @@ mod tests {
         assert!(!hides_on_click(false, "codex", "codex"));
     }
     #[test]
-    fn taskbar_summary_keeps_missing_quota_unknown_and_platform_totals_separate() {
-        let mut dashboard = Dashboard {
-            settings: crate::settings::Settings {
-                taskbar_platform: "all".into(),
-                ..Default::default()
-            },
-            snapshot: None,
-            quotas: Default::default(),
-            refreshing: false,
-            error: None,
-            memory_status: String::new(),
-            remote_snapshots: vec![],
-            sync_status: String::new(),
+    fn layout_drops_chart_then_compacts_and_only_uses_existing_free_space() {
+        let bar = Rect {
+            left: 0,
+            right: 1200,
+            top: 1040,
+            bottom: 1080,
         };
-        let loading = model(&dashboard);
-        assert_eq!(loading.segments.len(), 4);
-        assert_eq!(loading.segments[0].today, "—");
-        assert_eq!(loading.segments[0].quota, "—");
-        dashboard.quotas.insert(
-            "claude".into(),
-            crate::quota::Quota {
-                weekly: Some(crate::quota::Window {
-                    used_percent: 45.0,
-                    window_minutes: Some(10080),
-                    resets_at_ms: None,
-                }),
-                ..Default::default()
-            },
-        );
-        let loaded = model(&dashboard);
-        assert_eq!(loaded.segments[0].quota, "—");
-        assert_eq!(loaded.segments[1].quota, "55%");
-        dashboard.settings.show_claude = false;
-        assert_eq!(model(&dashboard).segments.len(), 3);
-        dashboard.settings.show_antigravity = false;
-        assert_eq!(model(&dashboard).segments.len(), 2);
+        let occupied = |stop| [Rect { right: stop, ..bar }];
+        let chart = place_segments(bar, &occupied(780), 2, true, true, 96).unwrap();
+        assert!(chart.chart);
+        assert!(!chart.compact);
+        assert_eq!(chart.count, 2);
+        let no_chart = place_segments(bar, &occupied(830), 2, true, true, 96).unwrap();
+        assert!(!no_chart.chart);
+        assert!(!no_chart.compact);
+        assert_eq!(no_chart.count, 2);
+        let compact = place_segments(bar, &occupied(930), 2, true, true, 96).unwrap();
+        assert!(!compact.chart);
+        assert!(compact.compact);
+        assert_eq!(compact.count, 2);
+        assert_eq!(compact.column(0).right, compact.column(1).left);
+        assert_eq!(compact.column(1).right, compact.area.width());
+        let fewer = place_segments(bar, &occupied(1030), 2, true, true, 96).unwrap();
+        assert_eq!(fewer.count, 1);
+        assert!(place_segments(bar, &occupied(1100), 2, true, true, 96).is_none());
     }
+
+    #[test]
+    fn placement_uses_fixed_dimensions_at_the_shell_dpi() {
+        let bar = Rect {
+            left: -1800,
+            right: 0,
+            top: 1040,
+            bottom: 1100,
+        };
+        let placement = place_segments(bar, &[], 3, false, false, 144).unwrap();
+        assert_eq!(placement.dpi, 144);
+        assert_eq!(placement.column_width, 234);
+        assert_eq!(placement.column(1).width(), 244);
+        assert_eq!(placement.area.height(), 48);
+        assert_eq!(placement.area.right, -12);
+    }
+
     #[test]
     fn compact_counts_match_mac_status_values() {
-        assert_eq!(compact(1200), "1K");
-        assert_eq!(compact(1234567), "1M");
-        assert_eq!(compact(20800000), "21M");
-        assert_eq!(compact(999999), "1000K");
+        assert_eq!(model::compact(1200), "1K");
+        assert_eq!(model::compact(1234567), "1M");
+        assert_eq!(model::compact(20800000), "21M");
+        assert_eq!(model::compact(999999), "1000K");
     }
 }
