@@ -37,12 +37,28 @@ pub(crate) struct Fingerprint(String);
 impl Fingerprint {
     pub(crate) fn read(path: &Path) -> Option<Self> {
         let metadata = path.metadata().ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
+        let modified_at = metadata.modified().ok()?;
+        let modified = modified_at.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        // Windows can give two equal-length rewrites the same timestamps.
+        // Only read content during the timestamp collision window, so older
+        // transcripts still take the metadata-only fast path.
+        #[cfg(windows)]
+        if modified_at.elapsed().unwrap_or_default() < Duration::from_secs(2) {
+            use std::hash::{DefaultHasher, Hasher};
+            use std::io::Read;
+
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut hash = DefaultHasher::new();
+            let mut buffer = [0; 16 * 1024];
+            loop {
+                let size = file.read(&mut buffer).ok()?;
+                if size == 0 {
+                    break;
+                }
+                hash.write(&buffer[..size]);
+            }
+            return Some(Self(format!("recent:{modified}:{}", hash.finish())));
+        }
         Some(Self(format!(
             "{}:{modified}:{}",
             metadata.len(),
@@ -367,7 +383,16 @@ mod tests {
         assert_eq!(cache.get_or_parse("test", &path, parse), "prefix");
         assert_eq!(cache.get_or_parse("test", &path, parse), "prefix");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        #[cfg(windows)]
+        let modified = path.metadata().unwrap().modified().unwrap();
         fs::write(&path, "update").unwrap();
+        #[cfg(windows)]
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         assert_eq!(cache.get_or_parse("test", &path, parse), "update");
         cache.store("test", &path, &Fingerprint::read(&path).unwrap(), &123);
         assert_eq!(cache.get_or_parse("test", &path, parse), "update");

@@ -35,6 +35,9 @@ jobs:
           xcodebuild -version
           swift --version
           cargo --version
+          # The helper fixtures launch Xcode's Python with a clean environment.
+          # Keep first-run toolchain initialization outside their timeout checks.
+          time env -i /usr/bin/python3 -c 'import json, os, pathlib, sys, time; print(sys.version)'
 
       - name: Test Swift packages and portal fixtures
         run: |
