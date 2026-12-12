@@ -70,3 +70,18 @@ Windows 的[原生验证脚本](scripts/Test-TokenBarNative.ps1)仅在临时 Git
 ~~~powershell
 cargo run --manifest-path Windows/src-tauri/Cargo.toml --example taskbar_layout --locked --quiet
 ~~~
+
+### 在云端对比升级前后的资源占用
+
+可在已有两份安装包后手动运行同一个工作流。以下命令的两个编号分别对应主分支 0.1.0 旧包和当前应用代码的候选包。在 Actions 的构建产物下载链接中，`artifacts/` 后的数字就是产物编号。两个构建都须成功，归档仍在保留期内。
+
+~~~sh
+gh workflow run build.yml --ref codex/windows-parity \
+  -f baseline_windows_artifact="$BASELINE_ID" \
+  -f candidate_windows_artifact="$CANDIDATE_ID" \
+  -f sample_seconds=600
+~~~
+
+填写编号会单独启动 Windows 验收，用 15 秒可快速验证安装流程。选择 600 秒时，旧版和候选版各进行 10 分钟空闲、10 分钟持续写入测试。两版都从后台启动，关闭任务栏读数与同步，设置每 60 秒刷新一次。测试使用 120 份合成 Codex 会话，写入阶段每 10 秒追加一次。完成后静默卸载候选版，重装旧版，核对核心文件、设置与合成设备标识，再次启动并卸载。
+
+报告中的 CPU 百分比以一个逻辑核心为 100%，累计应用进程组和已退出子进程的 CPU 用时。每秒采样一次各进程的工作集总和，可能重复计算共享页面，也可能漏掉短命进程的瞬时峰值。旧版的刷新计时包含额度查询，新版独立调度额度。两版数据反映后台使用体验，沙漏动画和任务栏绘制另由原生交互测试覆盖。

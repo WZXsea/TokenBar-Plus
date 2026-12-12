@@ -6,17 +6,30 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      baseline_windows_artifact:
+        description: 'Optional upgrade test only: Windows 0.1.0 installer artifact ID from a successful main build'
+        type: string
+      candidate_windows_artifact:
+        description: 'Upgrade test: Windows installer artifact ID for the selected application code'
+        type: string
+      sample_seconds:
+        description: 'Seconds per idle and active phase on each version'
+        type: choice
+        options: ['15', '600']
+        default: '15'
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  group: desktop-${{ github.event_name }}-${{ github.ref }}-${{ inputs.baseline_windows_artifact && 'compare' || 'build' }}
   cancel-in-progress: true
 
 jobs:
   cloud:
     name: Linux cloud workspace
+    if: ${{ !inputs.baseline_windows_artifact && !inputs.candidate_windows_artifact }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -46,6 +59,7 @@ jobs:
 
   macos:
     name: macOS arm64
+    if: ${{ !inputs.baseline_windows_artifact && !inputs.candidate_windows_artifact }}
     # Test natively on the host, then package both executables for Apple Silicon.
     # The Intel pool keeps development builds available during arm64 shortages.
     runs-on: ${{ startsWith(github.ref, 'refs/heads/codex/') && github.run_attempt == 1 && 'macos-26-intel' || 'macos-26' }}
@@ -142,6 +156,7 @@ jobs:
 
   windows:
     name: Windows x64 / ${{ matrix.stage }}
+    if: ${{ !inputs.baseline_windows_artifact && !inputs.candidate_windows_artifact }}
     strategy:
       fail-fast: false
       matrix:
@@ -238,4 +253,48 @@ jobs:
             ${{ runner.temp }}/tokenbar-native-evidence/*.png
             ${{ runner.temp }}/tokenbar-native-evidence/runtime.log
           if-no-files-found: error
+          retention-days: 7
+
+  windows-upgrade:
+    name: Windows x64 / upgrade and resource comparison
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.baseline_windows_artifact || inputs.candidate_windows_artifact) }}
+    runs-on: windows-2025
+    timeout-minutes: 65
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the verification scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch and verify the two Windows installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BASELINE_ARTIFACT: ${{ inputs.baseline_windows_artifact }}
+          CANDIDATE_ARTIFACT: ${{ inputs.candidate_windows_artifact }}
+        run: ./Windows/scripts/Get-TokenBarTestInstallers.ps1
+
+      - name: Measure, upgrade, roll back and uninstall
+        shell: pwsh
+        env:
+          SAMPLE_SECONDS: ${{ inputs.sample_seconds }}
+        run: |
+          ./Windows/scripts/Test-TokenBarUpgrade.ps1 `
+            -BaselineInstaller "$env:RUNNER_TEMP/tokenbar-packages/baseline.exe" `
+            -CandidateInstaller "$env:RUNNER_TEMP/tokenbar-packages/candidate.exe" `
+            -DurationSeconds $env:SAMPLE_SECONDS `
+            -EvidenceDirectory "$env:RUNNER_TEMP/tokenbar-upgrade"
+
+      - name: Keep only aggregate counters and package information
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TokenBar-upgrade-${{ inputs.sample_seconds }}s-${{ github.sha }}
+          path: ${{ runner.temp }}/tokenbar-upgrade/**/*.json
+          if-no-files-found: warn
           retention-days: 7
