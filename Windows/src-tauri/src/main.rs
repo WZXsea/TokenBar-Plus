@@ -7,6 +7,7 @@ mod process;
 mod queries;
 mod quota;
 mod refresh;
+mod sand;
 mod settings;
 mod snapshot_worker;
 mod source_watch;
@@ -45,6 +46,9 @@ struct Dashboard {
     snapshot: Option<Arc<ActivitySnapshot>>,
     speeds: std::collections::BTreeMap<String, tokenbar_helper::speed::SpeedReport>,
     credits: Option<Arc<workbuddy::Credits>>,
+    workbuddy_connected: bool,
+    workbuddy_loading: bool,
+    workbuddy_status: String,
     update: Option<updates::Update>,
     update_status: String,
     quotas: quota::Quotas,
@@ -63,6 +67,10 @@ impl Dashboard {
 struct AppState {
     dashboard: Mutex<Dashboard>,
     refresh: refresh::Scheduler,
+    portal: Mutex<workbuddy::portal::Client>,
+    portal_action: Mutex<()>,
+    portal_wakeup: tokio::sync::Notify,
+    sand: sand::Controller,
     history: Mutex<Option<queries::History>>,
     update_lock: Mutex<()>,
     publish_lock: Mutex<()>,
@@ -88,6 +96,23 @@ fn show_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     let _ = window.set_focus();
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
     let _ = app.emit_to("main", "panel-opened", ());
+    if get_active_platform(app.clone()) == "workbuddy" {
+        state(app).portal_wakeup.notify_one();
+    }
+}
+
+fn panel_closed(app: &tauri::AppHandle) {
+    state(app).sand.clear();
+    let _ = app.emit_to("main", "panel-closed", ());
+}
+
+#[tauri::command]
+async fn sand_frame(
+    app: tauri::AppHandle,
+    request: sand::Request,
+) -> Result<tauri::ipc::Response, String> {
+    let s = state(&app);
+    s.sand.frame(request).await.map(tauri::ipc::Response::new)
 }
 async fn publish(app: &tauri::AppHandle, state: &AppState) {
     let _publishing = state.publish_lock.lock().await;
@@ -148,7 +173,9 @@ fn toggle_existing_panel(
             "taskbar hide returned {result:?}; visible={:?}",
             window.is_visible()
         );
-        let _ = result;
+        if result.is_ok() {
+            panel_closed(app);
+        }
         return;
     }
     *active = platform.to_string();
@@ -192,6 +219,9 @@ fn get_active_platform(app: tauri::AppHandle) -> String {
 fn set_active_platform(app: tauri::AppHandle, platform: String) -> Result<(), String> {
     if !settings::PLATFORMS.contains(&platform.as_str()) {
         return Err("平台无效。".into());
+    }
+    if platform == "workbuddy" {
+        state(&app).portal_wakeup.notify_one();
     }
     *state(&app)
         .panel_platform
@@ -331,8 +361,12 @@ async fn save_settings(
         if !settings.shows(&active) {
             *active = "codex".to_string();
         }
+        if !settings.show_workbuddy {
+            state.sand.clear();
+        }
         dashboard.settings = settings;
         state.refresh.reconfigure();
+        state.portal_wakeup.notify_one();
     }
     drop(_sync);
     drop(_guard);
@@ -547,7 +581,8 @@ fn main() {
     macro_rules! command_handler {
         ($($extra:path),*) => {
             tauri::generate_handler![
-                get_dashboard, refresh_dashboard, save_settings, set_pinned,
+                get_dashboard, refresh_dashboard, save_settings, set_pinned, sand_frame,
+                workbuddy::portal::connect_workbuddy, workbuddy::portal::refresh_workbuddy, workbuddy::portal::disconnect_workbuddy,
                 queries::get_year_history, queries::price_quote, queries::check_for_updates, queries::open_release,
                 request_detail, copy_text, open_session,
                 get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope
@@ -577,7 +612,14 @@ fn main() {
         )
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(handler)
+        .invoke_handler(move |invoke| {
+            // The external login window and hidden billing page never receive host IPC.
+            if invoke.message.webview_ref().label() != "main" {
+                invoke.resolver.reject("该窗口不可调用本机命令。");
+                return true;
+            }
+            handler(invoke)
+        })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -620,12 +662,18 @@ fn main() {
                 "已载入上次同步记录"
             }
             .to_string();
+            let (portal, credits) =
+                workbuddy::portal::Client::restore(&dir, settings.statistics_time_zone);
+            let connected = portal.connected();
             app.manage(Arc::new(AppState {
                 dashboard: Mutex::new(Dashboard {
                     settings,
                     snapshot: None,
                     speeds: Default::default(),
-                    credits: None,
+                    credits,
+                    workbuddy_connected: connected,
+                    workbuddy_loading: false,
+                    workbuddy_status: String::new(),
                     update: None,
                     update_status: String::new(),
                     quotas,
@@ -636,6 +684,10 @@ fn main() {
                     sync_status,
                 }),
                 refresh: refresh::Scheduler::new(),
+                portal: Mutex::new(portal),
+                portal_action: Mutex::new(()),
+                portal_wakeup: tokio::sync::Notify::new(),
+                sand: sand::Controller::default(),
                 history: Mutex::new(None),
                 update_lock: Mutex::new(()),
                 publish_lock: Mutex::new(()),
@@ -721,6 +773,7 @@ fn main() {
                 }
             });
             refresh::start(handle.clone());
+            workbuddy::portal::schedule(handle.clone());
             queries::schedule_update_checks(handle);
             Ok(())
         })
@@ -732,9 +785,11 @@ fn main() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = window.hide();
+                    panel_closed(window.app_handle());
                     diagnostics::record("panel-close-hidden", serde_json::json!({}));
                 }
                 tauri::WindowEvent::Destroyed => {
+                    state(window.app_handle()).sand.clear();
                     diagnostics::record(
                         "panel-destroyed",
                         serde_json::json!({"label":window.label()}),
@@ -748,6 +803,7 @@ fn main() {
                         && !state(window.app_handle()).taskbar.pointer_pressed() =>
                 {
                     let _ = window.hide();
+                    panel_closed(window.app_handle());
                 }
                 _ => {}
             }

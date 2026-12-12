@@ -12,6 +12,7 @@ import { modelColor } from "./speed";
 import { planBadge, quotaBody } from "./quota-view";
 import { sectionEditor } from "./layout-settings";
 import { pricingEditor } from "./pricing-settings";
+import { createWorkBuddyPanel } from "./workbuddy-view";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -35,6 +36,9 @@ let pinned = false;
 let allDevices = true;
 let dashboardGeneration = 0;
 const speed = createSpeedPanel();
+let creditsPanel: ReturnType<typeof createWorkBuddyPanel> | undefined;
+let panelOpen = false;
+let panelLifecycleEvent = false;
 
 function statisticsTimeZone(): string {
   return data?.settings.statisticsTimeZone === "local" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC";
@@ -104,7 +108,7 @@ function header(): HTMLElement {
   pin.setAttribute("aria-pressed", String(pinned));
   const settings = button("⚙", () => { view = "settings"; render(); }, "icon");
   settings.title = "设置"; settings.setAttribute("aria-label", "设置");
-  const close = button("×", () => getCurrentWindow().hide(), "icon");
+  const close = button("×", hidePanel, "icon");
   close.title = "收起到托盘"; close.setAttribute("aria-label", close.title);
   actions.append(pin, settings, close);
   node.append(brand, actions);
@@ -224,6 +228,11 @@ function dashboard(): HTMLElement[] {
     speed.section.dataset.panel = "speed";
     speed.update(platform, data?.speeds?.[platform], statisticsTimeZone());
     panels.push(speed.section);
+  }
+  if (platform === "workbuddy" && sections.includes("credits")) {
+    creditsPanel ??= createWorkBuddyPanel(notify);
+    creditsPanel.update(data);
+    panels.push(creditsPanel.section);
   }
   if (data?.update) {
     const update = releaseSummary(data.update, false);
@@ -864,6 +873,7 @@ function render() {
         .find(row => row.dataset.focusId === selectedSession)?.focus({ preventScroll: true });
     }
   }
+  creditsPanel?.setOpen(panelOpen && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
   renderedView = view;
   renderedPlatform = platform;
   renderFooter();
@@ -885,9 +895,23 @@ window.addEventListener("keydown", event => {
   if (event.ctrlKey && event.key === ",") { event.preventDefault(); view = "settings"; render(); }
   if (event.key === "Escape") {
     if (view !== "dashboard") { view = view === "session" ? sessionReturnView : "dashboard"; render(); }
-    else void getCurrentWindow().hide();
+    else void hidePanel().catch(notify);
   }
 });
+async function hidePanel() {
+  await getCurrentWindow().hide();
+  panelLifecycleEvent = true;
+  setPanelOpen(false);
+}
+function setPanelOpen(open: boolean) {
+  panelOpen = open;
+  creditsPanel?.setOpen(open && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) creditsPanel?.setOpen(false);
+  else creditsPanel?.setOpen(panelOpen && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
+});
+window.addEventListener("pagehide", () => setPanelOpen(false));
 render();
 async function start() {
   await listen<Dashboard>("dashboard-updated", event => update(event.payload));
@@ -900,12 +924,20 @@ async function start() {
     const current = await invoke<Dashboard>("get_dashboard");
     if (generation === dashboardGeneration) update(current);
   }
+  await listen("panel-closed", () => {
+    panelLifecycleEvent = true;
+    setPanelOpen(false);
+  });
   await listen("panel-opened", async () => {
+    panelLifecycleEvent = true;
+    setPanelOpen(true);
     await readDashboard().catch(notify);
     if (!data?.refreshing && (!data?.snapshot || Date.now() - data.snapshot.generatedAtMs > 60000)) void invoke("refresh_dashboard");
   });
   platform = await invoke<Platform>("get_active_platform");
   await readDashboard();
   if (data) render();
+  const open = await getCurrentWindow().isVisible().catch(() => false);
+  if (open && !panelLifecycleEvent) setPanelOpen(true);
 }
 void start().catch(error => { app.append(el("p", "notice error", "应用初始化失败：" + String(error))); });

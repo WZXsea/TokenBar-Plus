@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -45,7 +46,8 @@ public enum ProcessRunner {
         environment: [String: String],
         timeout: TimeInterval,
         acceptsNonZeroExit: Bool = false,
-        maximumOutputBytes: Int = ProcessRunner.defaultMaximumOutputBytes) async throws -> ProcessRunResult
+        maximumOutputBytes: Int = ProcessRunner.defaultMaximumOutputBytes,
+        standardInput: Data? = nil) async throws -> ProcessRunResult
     {
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw ProcessRunnerError.executableNotFound(executableURL.path)
@@ -55,7 +57,8 @@ public enum ProcessRunner {
         process.executableURL = executableURL
         process.arguments = arguments
         process.environment = environment
-        process.standardInput = FileHandle.nullDevice
+        let stdinPipe = standardInput.map { _ in Pipe() }
+        process.standardInput = stdinPipe.map { $0 as Any } ?? FileHandle.nullDevice
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -83,6 +86,11 @@ public enum ProcessRunner {
             stderrCapture.stop()
             throw ProcessRunnerError.launchFailed(error.localizedDescription)
         }
+
+        let stdinWriter = stdinPipe.flatMap { pipe in
+            standardInput.map { Self.write($0, to: pipe.fileHandleForWriting) }
+        }
+        defer { stdinWriter?.close(flags: .stop) }
 
         let control = ProcessControl(process: process)
         var timeoutTask: Task<Void, Never>?
@@ -146,6 +154,22 @@ public enum ProcessRunner {
             }
             return ProcessRunResult(stdout: stdout.data, stderr: stderr.data)
         }
+    }
+
+    private static func write(_ input: Data, to handle: FileHandle) -> DispatchIO {
+        let descriptor = handle.fileDescriptor
+        #if canImport(Darwin)
+        // A helper that exits before reading stdin must never signal the app.
+        _ = Darwin.fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        #endif
+        let queue = DispatchQueue.global(qos: .utility)
+        let writer = DispatchIO(type: .stream, fileDescriptor: descriptor, queue: queue) { _ in
+            try? handle.close()
+        }
+        writer.write(offset: 0, data: input.withUnsafeBytes { DispatchData(bytes: $0) }, queue: queue) { done, _, error in
+            if done || error != 0 { writer.close() }
+        }
+        return writer
     }
 }
 

@@ -112,7 +112,7 @@ pub fn release_url(tag: &str) -> Result<String, String> {
 
 fn select_update(entries: &[Release], installed: &str) -> Result<Option<Update>, String> {
     let installed = Version::parse(installed).ok_or("无法识别当前安装版本。")?;
-    let mut newest = None;
+    let mut newest: Option<(Version<'_>, Update)> = None;
     for release in entries.iter().filter(|release| !release.draft) {
         let Some(version) = Version::parse(&release.tag_name) else {
             continue;
@@ -120,7 +120,7 @@ fn select_update(entries: &[Release], installed: &str) -> Result<Option<Update>,
         if version <= installed
             || newest
                 .as_ref()
-                .is_some_and(|(current, _): &(Version<'_>, Update)| &version <= current)
+                .is_some_and(|(current, _)| &version <= current)
             || !repository_url(&release.html_url, &["tag", &release.tag_name])
         {
             continue;

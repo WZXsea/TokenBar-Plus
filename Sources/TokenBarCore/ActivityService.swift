@@ -459,3 +459,17 @@ public struct ActivityService: ActivityProviding, Sendable {
         return candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }
     }
 }
+
+extension ActivityService: WorkBuddyCreditSummarizing {
+    func summarizeWorkBuddyCredits(
+        _ request: WorkBuddyCreditRequest, timeZone: String) async throws -> WorkBuddyCreditSummary
+    {
+        let input = try JSONEncoder().encode(request)
+        guard input.count <= 4 * 1_024 * 1_024 else { throw ActivityServiceError.historyUnavailable }
+        let result = try await ProcessRunner.run(
+            executableURL: self.resolveHelper(), arguments: ["credit-summary"],
+            environment: ["TZ": timeZone], timeout: 5,
+            maximumOutputBytes: 8 * 1_024 * 1_024, standardInput: input)
+        return try JSONDecoder().decode(WorkBuddyCreditSummary.self, from: result.stdout)
+    }
+}

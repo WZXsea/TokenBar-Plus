@@ -114,8 +114,8 @@ pub fn parse_codex(result: &Value) -> Result<Quota, String> {
         result,
         &["rateLimitResetCredits", "rate_limit_reset_credits"],
     );
-    let reset_credits =
-        credits_value.and_then(|value| parse_reset_credits(value, updated_at_ms, true));
+    let reset_credits = credits_value
+        .and_then(|value| parse_reset_credits(value, updated_at_ms, ResetCreditFeed::AppServer));
     let mut quota = Quota {
         updated_at_ms,
         available_reset_credits: reset_credits
@@ -163,7 +163,12 @@ fn reset_count(value: &Value) -> Option<i64> {
         .filter(|&count| count >= 0)
 }
 
-fn parse_reset_credits(value: &Value, now: i64, summary: bool) -> Option<ResetCredits> {
+enum ResetCreditFeed {
+    AppServer,
+    AccountHistory,
+}
+
+fn parse_reset_credits(value: &Value, now: i64, source: ResetCreditFeed) -> Option<ResetCredits> {
     let server_available_count = reset_count(value)?;
     let credits = value
         .get("credits")?
@@ -191,10 +196,9 @@ fn parse_reset_credits(value: &Value, now: i64, summary: bool) -> Option<ResetCr
     });
     Some(ResetCredits {
         // The app-server list can be capped independently from its available count.
-        available_count: if summary {
-            server_available_count
-        } else {
-            available.clone().count() as i64
+        available_count: match source {
+            ResetCreditFeed::AppServer => server_available_count,
+            ResetCreditFeed::AccountHistory => available.clone().count() as i64,
         },
         next_expires_at_ms: available.filter_map(|credit| credit.expires_at_ms).min(),
         credits,
@@ -343,17 +347,21 @@ async fn codex_reset_credits(settings: &Settings) -> Option<ResetCredits> {
     parse_reset_credits(
         &serde_json::from_slice(&body).ok()?,
         chrono::Utc::now().timestamp_millis(),
-        false,
+        ResetCreditFeed::AccountHistory,
     )
 }
 
 async fn codex(settings: &Settings) -> Result<Quota, String> {
     let mut quota = codex_limits(settings).await?;
     if quota.reset_credits.is_none() {
-        if let Some(credits) = codex_reset_credits(settings).await {
-            quota
-                .available_reset_credits
-                .get_or_insert(credits.available_count);
+        if let Some(mut credits) = codex_reset_credits(settings).await {
+            if let Some(known_count) = quota.available_reset_credits {
+                if credits.server_available_count != Some(known_count) {
+                    return Ok(quota);
+                }
+                credits.available_count = known_count;
+            }
+            quota.available_reset_credits = Some(credits.available_count);
             quota.reset_credits = Some(credits);
         }
     }
@@ -738,7 +746,7 @@ mod tests {
             {"status": "used", "expires_at": null}
         ]});
         let now = date(&json!("2027-01-02T00:00:00Z")).unwrap();
-        let result = parse_reset_credits(&value, now, false).unwrap();
+        let result = parse_reset_credits(&value, now, ResetCreditFeed::AccountHistory).unwrap();
         assert_eq!(result.available_count, 1);
         assert_eq!(
             result.next_expires_at_ms,

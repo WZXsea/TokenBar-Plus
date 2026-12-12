@@ -4,6 +4,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const packageLock = JSON.parse(readFileSync(resolve(root, "../Package.resolved"), "utf8"));
+const box2dPin = packageLock.pins.find(pin => pin.identity === "box2d");
+if (box2dPin?.location !== "https://github.com/erincatto/box2d.git" || box2dPin.state?.version !== "3.2.0"
+    || !/^[0-9a-f]{40}$/.test(box2dPin.state.revision)) throw new Error("Package.resolved does not pin the official Box2D 3.2.0 source.");
 const metadata = JSON.parse(execFileSync("cargo", [
   "metadata", "--manifest-path", resolve(root, "src-tauri/Cargo.toml"),
   "--locked", "--format-version", "1", "--filter-platform", "x86_64-pc-windows-msvc",
@@ -26,8 +30,12 @@ for (const name of readdirSync(apiRoot).filter(n => /^LICENSE/i.test(n))) {
   const path = resolve(apiRoot, name);
   if (statSync(path).isFile()) sections.push("<section><h2>@tauri-apps/api</h2><pre>" + escape(readFileSync(path, "utf8")) + "</pre></section>");
 }
+const box2d = resolve(root, "../.build/windows/box2d", box2dPin.state.revision);
+const box2dLicense = readFileSync(resolve(box2d, "LICENSE"), "utf8");
+sections.push("<section><h2>Box2D " + escape(box2dPin.state.version) + "</h2><p>MIT · "
+  + escape(box2dPin.state.revision) + "</p><pre>" + escape(box2dLicense) + "</pre></section>");
 writeFileSync(resolve(root, "ThirdPartyLicenses.html"), "<!doctype html><html lang=en><meta charset=utf-8><title>TokenBar Windows third-party licenses</title>"
   + "<style>body{font:14px/1.6 sans-serif;max-width:900px;margin:32px auto}pre{white-space:pre-wrap}section{border-top:1px solid #ccc;margin-top:24px}</style>"
-  + "<h1>TokenBar Windows third-party licenses</h1><p>Generated from the locked Windows Rust dependency graph and bundled Tauri JavaScript API.</p>"
+  + "<h1>TokenBar Windows third-party licenses</h1><p>Generated from the locked Windows Rust dependency graph, bundled Tauri JavaScript API, and shared Box2D source.</p>"
   + sections.join("\n") + "</html>");
 console.log("Generated Windows dependency notices for " + packages.length + " Rust packages.");

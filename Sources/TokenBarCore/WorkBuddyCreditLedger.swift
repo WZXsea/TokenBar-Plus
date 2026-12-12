@@ -36,7 +36,8 @@ public struct WorkBuddyCreditLedger: Codable, Equatable, Sendable {
 
     /// The official ledger includes all charges from coveredFrom through asOf.
     public init(asOf: Date, coveredFrom: Date, events: [WorkBuddyCreditEvent]) {
-        self.init(asOf: asOf, coveredFrom: coveredFrom, events: events, coveredIntervals: nil)
+        self.init(asOf: asOf, coveredFrom: coveredFrom,
+                  events: events.filter { coveredFrom <= $0.at && $0.at <= asOf }, coveredIntervals: nil)
     }
 
     private init(asOf: Date, coveredFrom: Date, events: [WorkBuddyCreditEvent], coveredIntervals: [DateInterval]?) {
@@ -46,7 +47,7 @@ public struct WorkBuddyCreditLedger: Codable, Equatable, Sendable {
         self.coveredIntervals = coveredIntervals
     }
 
-    private var intervals: [DateInterval] {
+    var intervals: [DateInterval] {
         guard self.coveredFrom <= self.asOf else { return [] }
         return self.coveredIntervals ?? [DateInterval(start: self.coveredFrom, end: self.asOf)]
     }

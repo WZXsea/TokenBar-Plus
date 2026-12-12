@@ -692,6 +692,10 @@ public struct SynchronizedActivityService: ActivityProviding, Sendable {
 
     public func stop() { self.local.stop() }
 
+    var workBuddyCreditSummarizer: (any WorkBuddyCreditSummarizing)? {
+        self.local as? any WorkBuddyCreditSummarizing
+    }
+
     public func fetchActivity(
         sinceWeeklyResetAt: Date?,
         statisticsTimeZone: TokenBarStatisticsTimeZone) async throws -> ActivitySnapshot

@@ -88,6 +88,10 @@ public final class DashboardModel {
     @ObservationIgnored private var activityRefreshNeedsFollowUp = false
     @ObservationIgnored private var lastQuotaRefreshAttemptAt: [TokenPlatform: Date] = [:]
     @ObservationIgnored private var quotaAccountGeneration: [TokenPlatform: Int] = [:]
+    private var workBuddyProjection: WorkBuddyCreditProjection?
+    @ObservationIgnored private var workBuddyProjectionTask: Task<Void, Never>?
+    @ObservationIgnored private var workBuddyDayTask: Task<Void, Never>?
+    @ObservationIgnored private var workBuddyFallbackDays: (day: Date, cutoff: Date?, zone: TimeZone, charges: [WorkBuddyDailyCharge])?
     @ObservationIgnored private var quotaRefreshEnabledPlatforms: Set<TokenPlatform>
     @ObservationIgnored private var quotaResetDetector = QuotaResetDetector()
     @ObservationIgnored private var isStarted = false
@@ -209,6 +213,7 @@ public final class DashboardModel {
                 self.weeklyQuotaUsageHistories)
         }
 
+        self.refreshWorkBuddyProjection(previous: self.quotaState(for: .workbuddy).value)
         self.startRefreshTimers()
         await self.refreshAll(forceQuota: false)
     }
@@ -216,6 +221,7 @@ public final class DashboardModel {
     public func stop() {
         self.invalidateHistory()
         self.isStarted = false
+        self.invalidateWorkBuddyProjection()
         self.quotaTimerTask?.cancel()
         self.quotaTimerTask = nil
         self.automaticQuotaRefreshGeneration += 1
@@ -274,6 +280,7 @@ public final class DashboardModel {
         guard self.statisticsTimeZone != timeZone else { return false }
         self.statisticsTimeZone = timeZone
         self.invalidateHistory()
+        self.refreshWorkBuddyProjection(previous: self.quotaState(for: .workbuddy).value)
         return true
     }
 
@@ -287,6 +294,7 @@ public final class DashboardModel {
             return self.quotaRefreshEnabledPlatforms.insert(platform).inserted
         }
         guard self.quotaRefreshEnabledPlatforms.remove(platform) != nil else { return false }
+        if platform == .workbuddy { self.invalidateWorkBuddyProjection() }
         self.lastQuotaRefreshAttemptAt.removeValue(forKey: platform)
         self.quotaResetDetector.reset(for: platform)
         let state = self.quotaState(for: platform)
@@ -333,6 +341,7 @@ public final class DashboardModel {
     /// Account changes invalidate both the saved balance and any unfinished query for that account.
     public func clearQuota(for platform: TokenPlatform) async {
         self.quotaAccountGeneration[platform, default: 0] += 1
+        if platform == .workbuddy { self.invalidateWorkBuddyProjection() }
         self.lastQuotaRefreshAttemptAt.removeValue(forKey: platform)
         self.quotaResetDetector.reset(for: platform)
         self.setQuotaState(DashboardSourceState(), for: platform)
@@ -455,13 +464,91 @@ public final class DashboardModel {
 
     public func workBuddyCreditReading() -> WorkBuddyCreditReading? {
         guard let snapshot = self.quotaState(for: .workbuddy).value else { return nil }
-        return self.workBuddyCreditPacing.reading(for: snapshot, at: self.now())
+        let now = self.now()
+        let zone = self.workBuddyCreditPacing.timeZone
+        return self.currentWorkBuddyProjection(at: now, timeZone: zone)?.reading
+            ?? self.workBuddyCreditPacing.reading(for: snapshot, at: now)
     }
 
     public func workBuddyDailyCharges(count: Int) -> [WorkBuddyDailyCharge] {
-        WorkBuddyCreditLedger.days(
-            endingAt: self.now(), count: count, timeZone: self.historyTimeZone,
-            ledger: self.quotaState(for: .workbuddy).value?.accountCredits?.ledger)
+        guard count > 0 else { return [] }
+        let now = self.now()
+        let zone = self.workBuddyCreditPacing.timeZone
+        if let projection = self.currentWorkBuddyProjection(at: now, timeZone: zone), count <= projection.days.count {
+            return Array(projection.days.suffix(count))
+        }
+        let ledger = self.quotaState(for: .workbuddy).value?.accountCredits?.ledger
+        let day = WorkBuddyCreditRequest.dayStart(in: zone, at: now)
+        let cutoff = ledger.map { min(now, $0.asOf) }
+        if let cached = self.workBuddyFallbackDays, cached.day == day, cached.cutoff == cutoff,
+           cached.zone == zone, cached.charges.count >= count
+        {
+            return Array(cached.charges.suffix(count))
+        }
+        let charges = WorkBuddyCreditLedger.days(endingAt: now, count: max(7, count), timeZone: zone, ledger: ledger)
+        self.workBuddyFallbackDays = (day, cutoff, zone, charges)
+        return Array(charges.suffix(count))
+    }
+
+    private func currentWorkBuddyProjection(at now: Date, timeZone: TimeZone) -> WorkBuddyCreditProjection? {
+        guard let projection = self.workBuddyProjection,
+              projection.statisticsTimeZone == self.statisticsTimeZone,
+              projection.timeZone == timeZone,
+              projection.dayStart == WorkBuddyCreditRequest.dayStart(in: timeZone, at: now)
+        else { return nil }
+        return projection
+    }
+
+    private func invalidateWorkBuddyProjection() {
+        self.workBuddyProjectionTask?.cancel()
+        self.workBuddyProjectionTask = nil
+        self.workBuddyDayTask?.cancel()
+        self.workBuddyDayTask = nil
+        self.workBuddyProjection = nil
+        self.workBuddyFallbackDays = nil
+    }
+
+    private func refreshWorkBuddyProjection(
+        previous: QuotaSnapshot?, sample: QuotaSnapshot? = nil, observation: WorkBuddyCreditLedger? = nil)
+    {
+        let projected = self.workBuddyProjection
+        self.invalidateWorkBuddyProjection()
+        let summarizer = (self.activityService as? any WorkBuddyCreditSummarizing)
+            ?? (self.activityService as? SynchronizedActivityService)?.workBuddyCreditSummarizer
+        guard self.quotaRefreshEnabledPlatforms.contains(.workbuddy),
+              let service = summarizer,
+              let current = self.quotaState(for: .workbuddy).value, let scope = current.accountCredits?.accountScope
+        else { return }
+        let previousState: WorkBuddyCreditRequest.State? = if let projected, let previous,
+            projected.scope == scope, projected.snapshotAt == previous.updatedAt,
+            projected.sourceLedger == previous.accountCredits?.ledger
+        { projected.state } else { nil }
+        let statisticsTimeZone = self.statisticsTimeZone
+        let zone = self.workBuddyCreditPacing.timeZone
+        let now = self.now()
+        self.workBuddyProjectionTask = Task { @MainActor [weak self] in
+            let projection = try? await WorkBuddyCreditProjection.load(
+                using: service, scope: scope, timeZone: zone, statisticsTimeZone: statisticsTimeZone,
+                now: now, current: current, previous: previous, previousState: previousState,
+                sample: sample, observation: observation)
+            guard let self, !Task.isCancelled,
+                  let value = self.quotaState(for: .workbuddy).value,
+                  value.accountCredits?.accountScope == scope,
+                  value.updatedAt == current.updatedAt,
+                  self.statisticsTimeZone == statisticsTimeZone
+            else { return }
+            self.workBuddyProjection = projection
+            self.workBuddyProjectionTask = nil
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        if self.isStarted, let nextDay = calendar.dateInterval(of: .day, for: now)?.end {
+            self.workBuddyDayTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(nextDay.timeIntervalSince(now))) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.refreshWorkBuddyProjection(previous: self.quotaState(for: .workbuddy).value)
+            }
+        }
     }
 
     private var workBuddyCreditPacing: WorkBuddyCreditPacing {
@@ -530,6 +617,9 @@ public final class DashboardModel {
                 accepted?.accountCredits?.ledger = credits.ledger.map { previousLedger.merging(with: $0) } ?? previousLedger
             }
             self.setQuotaState(DashboardSourceState(value: accepted ?? current), for: platform)
+            if accepted != nil {
+                self.refreshWorkBuddyProjection(previous: previousAccount, sample: snapshot, observation: snapshot.accountCredits?.ledger)
+            }
             return accepted != nil
         }
         let snapshot = Self.mergingMissingResetDates(
@@ -552,7 +642,8 @@ public final class DashboardModel {
 
     private func acceptWorkBuddyLedger(_ ledger: WorkBuddyCreditLedger, forSnapshotAt snapshotAt: Date) -> Bool {
         let state = self.quotaState(for: .workbuddy)
-        guard var snapshot = state.value, let credits = snapshot.accountCredits else { return false }
+        guard let previous = state.value, let credits = previous.accountCredits else { return false }
+        var snapshot = previous
         let merged = credits.ledger.map { current in
             snapshot.updatedAt == snapshotAt ? current.merging(with: ledger) : ledger.merging(with: current)
         } ?? ledger
@@ -560,11 +651,18 @@ public final class DashboardModel {
         snapshot.accountCredits?.ledger = merged
         self.setQuotaState(DashboardSourceState(
             value: snapshot, isRefreshing: state.isRefreshing, errorMessage: state.errorMessage), for: .workbuddy)
+        if previous.updatedAt != snapshotAt, credits.ledger?.asOf == ledger.asOf {
+            // Equal-time ledger responses use the newer balance request's result for overlap.
+            self.refreshWorkBuddyProjection(previous: snapshot)
+        } else {
+            self.refreshWorkBuddyProjection(previous: previous, observation: ledger)
+        }
         return true
     }
 
     private func discardWorkBuddyAuthorization() {
         self.quotaAccountGeneration[.workbuddy, default: 0] += 1
+        self.invalidateWorkBuddyProjection()
         self.setQuotaState(DashboardSourceState(
             errorMessage: WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription), for: .workbuddy)
     }

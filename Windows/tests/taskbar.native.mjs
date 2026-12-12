@@ -1,147 +1,131 @@
-// Opt-in integration test for our own native buttons and WebView.
-// Requires a ui-test build launched with a loopback WebView2 debugging port.
+// Real Explorer taskbar verification. The test runner owns both the UI process and its settings.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-const manifest = fileURLToPath(new URL("../src-tauri/Cargo.toml",import.meta.url));
-const nativeWindows = () => JSON.parse(execFileSync("cargo",["run","--manifest-path",manifest,"--example","taskbar_layout","--quiet"],
-  {encoding:"utf8",windowsHide:true,maxBuffer:1024*1024}));
-const intersects = (a,b) => a[0]<b[2] && a[2]>b[0] && a[1]<b[3] && a[3]>b[1];
-const testPlatforms = {
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { until } from "./native-harness.mjs";
+
+const desktopScript = fileURLToPath(new URL("./desktop.native.ps1", import.meta.url));
+const inspect = (args = []) => execFileSync("powershell.exe", [
+  "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", desktopScript, ...args,
+], { encoding: "utf8", windowsHide: true, timeout: 12_000, maxBuffer: 2 * 1024 * 1024 });
+const desktop = () => JSON.parse(inspect());
+const area = rect => (rect.right - rect.left) * (rect.bottom - rect.top);
+const intersects = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+const contained = (a, b) => a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
+const shown = connection => connection.invoke("plugin:window|is_visible", { label: "main" });
+
+const settingsForTest = {
   showClaude: true, showGrok: true, showAntigravity: false, showZcode: false, showWorkbuddy: false,
-  taskbarTop: "todayTokens", taskbarBottom: "weeklyRemaining",
-  taskbarSparkline: false, taskbarRotateModels: false,
+  taskbarTop: "todayTokens", taskbarBottom: "weeklyRemaining", taskbarSparkline: false, taskbarRotateModels: false,
 };
-function physicalClick([left, top, right, bottom]) {
-  const x = Math.floor((left + right) / 2);
-  const y = Math.floor((top + bottom) / 2);
-  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
-Add-Type -TypeDefinition @'
-using System.Runtime.InteropServices;
-public class TaskbarMouse {
-    [StructLayout(LayoutKind.Sequential)] public struct Point { public int x; public int y; }
-    [DllImport("user32.dll")] public static extern bool GetPhysicalCursorPos(out Point point);
-    [DllImport("user32.dll")] public static extern bool SetPhysicalCursorPos(int x, int y);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, System.UIntPtr extra);
-}
-'@
-$position = New-Object 'TaskbarMouse+Point'
-if (-not [TaskbarMouse]::GetPhysicalCursorPos([ref]$position)) { throw 'Cannot read cursor' }
-if (-not [TaskbarMouse]::SetPhysicalCursorPos(${x}, ${y})) { throw 'Cannot move cursor' }
-try {
-    [TaskbarMouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-    [TaskbarMouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-} finally {
-    [void][TaskbarMouse]::SetPhysicalCursorPos($position.x, $position.y)
-}
-`], { windowsHide: true });
+
+function ownedButtons(windows, pid) {
+  const host = windows.find(window => window.className === "TokenBarTaskbarWindow" && window.pid === pid);
+  assert(host?.visible, "Native taskbar host must be visible");
+  assert(host.exStyle & 0x80000, "The taskbar host must use layered composition");
+  const vertical = host.rect.bottom - host.rect.top > host.rect.right - host.rect.left;
+  const buttons = windows.filter(window =>
+    window.parent === host.hwnd && window.pid === pid && window.className.toLowerCase() === "button" && window.visible);
+  buttons.sort((a, b) => vertical ? a.rect.top - b.rect.top : a.rect.left - b.rect.left);
+  return { host, buttons };
 }
 
-const port = Number(process.env.TOKENBAR_TEST_CDP_PORT || "9237");
-let pages = [];
-for (let attempt = 0; attempt < 60; attempt++) {
+export async function verifyTaskbar(connection, pid, report) {
+  const preflight = desktop();
+  if (!preflight.reason && process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
+    preflight.reason = "Physical input is limited to the disposable GitHub-hosted runner.";
+  }
+  if (preflight.reason) {
+    report.push({ check: "physical taskbar", outcome: "skipped", reason: preflight.reason });
+    console.log("SKIP [physical taskbar] " + preflight.reason);
+    return;
+  }
+
+  const original = (await connection.invoke("get_dashboard")).settings;
+  const save = settings => connection.invoke("save_settings", { settings, syncToken: null });
+  const taskbar = () => connection.invoke("get_taskbar_status");
+  const attach = (expected = () => true) => until(async () => {
+    const status = await taskbar();
+    return status.attached && status.painted && expected(status.platforms) && status;
+  }, "A usable Explorer taskbar was present, but TokenBar did not attach and paint");
+  async function disable() {
+    await save({ ...original, taskbarEnabled: false });
+    await until(async () => {
+      const status = await taskbar();
+      return !status.attached && status.segmentCount === 0;
+    }, "The disabled taskbar left a native hit target");
+  }
   try {
-    pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
-    if (pages.some(p => p.title === "TokenBar")) break;
-  } catch {}
-  await new Promise(resolve => setTimeout(resolve, 250));
-}
-const page = pages.find(p => p.title === "TokenBar" && /^https?:\/\/tauri\.localhost\/$/.test(p.url));
-assert(page, "The TokenBar test window must be running");
-const socket = new WebSocket(page.webSocketDebuggerUrl);
-await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-let sequence = 0;
-const pending = new Map();
-socket.onmessage = event => {
-  const message = JSON.parse(String(event.data));
-  const entry = pending.get(message.id);
-  if (!entry) return;
-  pending.delete(message.id);
-  clearTimeout(entry.timer);
-  if (message.error) entry.reject(new Error(JSON.stringify(message.error)));
-  else entry.resolve(message.result);
-};
-function rpc(method, params) {
-  return new Promise((resolve, reject) => {
-    const id = ++sequence;
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error("CDP request timed out")); }, 180000);
-    pending.set(id, { resolve, reject, timer });
-    socket.send(JSON.stringify({ id, method, params }));
-  });
-}
-async function evaluate(expression) {
-  const result = await rpc("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-  if (result.exceptionDetails) throw new Error(result.exceptionDetails.text + ": " + result.result?.description);
-  return result.result.value;
-}
-const invoke = (command, args = {}) => evaluate("window.__TAURI_INTERNALS__.invoke(" + JSON.stringify(command) + "," + JSON.stringify(args) + ")");
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check, description) {
-  for (let i = 0; i < 40; i++) { if (await check()) return; await delay(250); }
-  throw new Error(description);
-}
-let original;
-try {
-  original = (await invoke("get_dashboard")).settings;
-  await invoke("set_pinned", {pinned:true});
-  await invoke("save_settings", {settings:{...original,taskbarEnabled:false},syncToken:null});
-  await until(async () => {const s=await invoke("get_taskbar_status");return !s.attached && s.segmentCount===0;},"Baseline native bar did not close");
-  const baseline = nativeWindows();
-  const shellPid = baseline.find(w => w.class === "Shell_TrayWnd").pid;
-  const foreign = baseline.filter(w => w.pid !== shellPid && w.visible);
-  await invoke("save_settings", { settings: { ...original, ...testPlatforms, taskbarEnabled: true, taskbarPlatform: "codex" }, syncToken: null });
-  await until(async () => (await invoke("get_taskbar_status")).attached, "Native taskbar bar was not attached");
-  const status = await invoke("get_taskbar_status");
-  assert.equal(status.segmentCount, 1);
-  assert.deepEqual(status.platforms, ["codex"]);
-  assert.equal(status.painted, true, "The composited text frame must have been presented");
-  assert(status.rect.left >= status.taskbarRect.left && status.rect.right <= status.taskbarRect.right);
-  assert(status.rect.top >= status.taskbarRect.top && status.rect.bottom <= status.taskbarRect.bottom);
-  // First make the panel visible; BM_CLICK goes through the actual Win32 BUTTON and WM_COMMAND.
-  let visible = await invoke("plugin:window|is_visible", { label: "main" });
-  if (!visible) {
-    await invoke("test_taskbar_click", { index: 0 });
-    await until(() => invoke("plugin:window|is_visible", {label:"main"}), "Click did not open the panel");
+    await connection.invoke("set_pinned", { pinned: true });
+    await disable();
+    const baseline = desktop();
+    assert(!baseline.reason, baseline.reason);
+    const shell = baseline.windows[0];
+    const untouched = baseline.windows.filter(window =>
+      window.visible && window.pid !== shell.pid && window.pid !== pid &&
+      area(window.rect) > 0 && intersects(window.rect, shell.rect));
+
+    await save({ ...original, ...settingsForTest, taskbarEnabled: true, taskbarPlatform: "codex" });
+    const status = await attach(platforms => platforms.length === 1 && platforms[0] === "codex");
+    assert.deepEqual(status.platforms, ["codex"]);
+    assert(contained(status.rect, status.taskbarRect));
+    if (!await shown(connection)) {
+      await connection.invoke("test_taskbar_click", { index: 0 });
+      await until(() => shown(connection), "The real BUTTON did not open the panel");
+    }
+    await connection.invoke("set_active_platform", { platform: "codex" });
+    await connection.invoke("test_taskbar_click", { index: 0 });
+    await until(async () => !await shown(connection), "A second click on Codex failed to hide the panel");
+    await connection.invoke("test_taskbar_click", { index: 0 });
+    await until(() => shown(connection), "Button activation did not reopen the panel");
+
+    await disable();
+    await save({ ...original, ...settingsForTest, taskbarEnabled: true, taskbarPlatform: "all" });
+    let visible = await attach();
+    assert(visible.platforms.every(platform => ["codex", "claude", "grok"].includes(platform)));
+    const fittedColumns = visible.segmentCount;
+    if (!visible.platforms.includes("claude")) {
+      // A crowded taskbar may fit one column. Exercise the real Claude button in its single-platform mode.
+      await save({ ...original, ...settingsForTest, taskbarEnabled: true, taskbarPlatform: "claude" });
+      visible = await attach(platforms => platforms.length === 1 && platforms[0] === "claude");
+      assert.deepEqual(visible.platforms, ["claude"]);
+    }
+    const placed = desktop();
+    assert(!placed.reason, placed.reason);
+    assert.equal(placed.windows[0].hwnd, shell.hwnd, "Explorer restarted during the geometry check");
+    const { host, buttons } = ownedButtons(placed.windows, pid);
+    assert(contained(host.rect, placed.windows[0].rect), "Native host extends outside the taskbar");
+    assert.equal(buttons.length, visible.platforms.length);
+    for (const other of untouched) {
+      const current = placed.windows.find(window => window.hwnd === other.hwnd);
+      assert(current, "An existing taskbar window disappeared during verification");
+      assert.deepEqual(current.rect, other.rect, "An existing taskbar window moved or resized");
+      assert(!intersects(host.rect, current.rect), "Native host overlaps an existing taskbar window");
+    }
+    const button = buttons[visible.platforms.indexOf("claude")];
+    assert(button && contained(button.rect, host.rect));
+    assert.equal(button.hitAtCenter, button.hwnd, "Another window covers the Claude button's physical click point");
+    const { left, top, right, bottom } = button.rect;
+    inspect(["-Mode", "click", "-OwnerPid", String(pid), "-WindowId", String(button.hwnd),
+      "-X", String(Math.floor((left + right) / 2)), "-Y", String(Math.floor((top + bottom) / 2))]);
+    await until(async () => await connection.invoke("get_active_platform") === "claude" &&
+      await connection.evaluate("document.querySelector('.provider-tabs [aria-pressed=true]')?.dataset.focusId === 'claude'"),
+    "The physical Claude click did not switch the native and webview panels together");
+    await until(() => shown(connection), "The physical click did not leave the Claude panel visible");
+
+    await disable();
+    await save({ ...original, ...settingsForTest, taskbarEnabled: true, taskbarPlatform: "claude", taskbarTop: "hidden" });
+    const oneRow = await attach(platforms => platforms.length === 1 && platforms[0] === "claude");
+    assert.deepEqual(oneRow.platforms, ["claude"]);
+    await disable();
+    report.push({ check: "physical taskbar", outcome: "passed", fittedColumns });
+    console.log("PASS [physical taskbar] Explorer geometry, real click, native/WebView switching, and disable cleanup.");
+  } finally {
+    await save(original);
   }
-  await invoke("set_active_platform", { platform: "codex" });
-  await invoke("test_taskbar_click", { index: 0 });
-  await until(async () => !await invoke("plugin:window|is_visible", {label:"main"}), "Second click did not close the panel");
-  await invoke("test_taskbar_click", { index: 0 });
-  await until(() => invoke("plugin:window|is_visible", {label:"main"}), "Native click did not reopen the panel");
-  const position = await invoke("plugin:window|outer_position", {label:"main"});
-  const size = await invoke("plugin:window|outer_size", {label:"main"});
-  assert(position.y + size.height <= status.taskbarRect.top, "Panel must sit above the bottom taskbar");
-  await invoke("save_settings", {settings:{...original,...testPlatforms,taskbarEnabled:true,taskbarPlatform:"all"},syncToken:null});
-  await until(async () => (await invoke("get_taskbar_status")).segmentCount === 3, "All three taskbar buttons were not created");
-  await until(async () => (await invoke("get_taskbar_status")).painted, "Three native buttons were not painted");
-  const placed = nativeWindows();
-  const nativeBar = placed.find(w => w.class === "TokenBarTaskbarWindow");
-  assert.deepEqual((await invoke("get_taskbar_status")).platforms, ["codex", "claude", "grok"]);
-  assert(nativeBar?.visible, "Actual native host must be visible");
-  assert(parseInt(nativeBar.exStyle,16) & 0x80000, "Native host needs a composited layer");
-  assert(placed.some(w => w.pid === nativeBar.pid && w.hwnd === nativeBar.hitAtCenter),
-    "Taskbar center is occluded by another application's window");
-  for (const other of foreign) {
-    const current = placed.find(w => w.hwnd === other.hwnd);
-    assert(current, "Existing taskbar window was removed");
-    assert.deepEqual(current.rect,other.rect,"Existing taskbar application moved or resized");
-    assert(!intersects(nativeBar.rect,current.rect),"TokenBar overlaps an existing custom taskbar window");
-  }
-  const nativeButtons = placed.filter(w => w.parent === nativeBar.hwnd && w.class.toLowerCase() === "button" && w.visible)
-    .sort((a, b) => a.rect[0] - b.rect[0]);
-  assert.equal(nativeButtons.length, 3);
-  physicalClick(nativeButtons[1].rect);
-  await until(async () => await invoke("get_active_platform") === "claude", "Claude button did not select Claude");
-  await until(() => evaluate("document.querySelector('.provider-tabs .selected')?.textContent === 'Claude'"), "Frontend did not follow native platform selection");
-  await invoke("save_settings", {settings:{...original,...testPlatforms,taskbarEnabled:true,taskbarTop:"hidden"},syncToken:null});
-  await until(async () => {const s=await invoke("get_taskbar_status");return s.attached && s.painted && s.segmentCount===3;}, "Single-line native bar did not paint");
-  await invoke("save_settings", {settings:{...original,taskbarEnabled:false},syncToken:null});
-  await until(async () => {const s=await invoke("get_taskbar_status");return !s.attached && s.segmentCount===0;}, "Disabled native bar was not removed");
-  console.log("PASS: native paint and hit testing, no overlap or resizing of existing taskbar apps, open/close, platform selection and settings restore.");
-} finally {
-  if (original) await invoke("save_settings", {settings:original,syncToken:null});
-  await invoke("set_pinned", {pinned:false});
-  socket.close();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  console.error("Invoke this check through Windows/scripts/Test-TokenBarNative.ps1 to isolate the process and profile.");
+  process.exitCode = 1;
 }

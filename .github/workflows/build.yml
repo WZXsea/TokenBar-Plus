@@ -42,6 +42,7 @@ jobs:
           cargo test --frozen --manifest-path Sync/Cargo.toml
           npm --prefix Windows test
           npm --prefix Windows run build
+          (cd Sync/Linux && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests)
 
   macos:
     name: macOS arm64
@@ -66,11 +67,14 @@ jobs:
           python --version
 
       - name: Test Swift packages and portal fixtures
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.build/rust
+          TOKENBAR_TEST_HELPER: ${{ github.workspace }}/.build/rust/debug/tokenbar-helper
         run: |
+          cargo build --manifest-path Helper/Cargo.toml --locked --bin tokenbar-helper
+          test -x "$TOKENBAR_TEST_HELPER"
           TOKENBAR_TEST_PYTHON="$(command -v python3)" swift test
-          if [[ -f Tests/PortalFixtures/workbuddy-ledger.cjs ]]; then
-            node Tests/PortalFixtures/workbuddy-ledger.cjs
-          fi
+          node Tests/PortalFixtures/workbuddy-ledger.cjs
 
       - name: Test Helper and Sync with locked dependencies
         env:
@@ -84,6 +88,10 @@ jobs:
           CODESIGN_IDENTITY: '-'
         run: |
           ./Scripts/package_app.sh
+          for observer in workbuddy-balance workbuddy-ledger; do
+            bundled=$(find TokenBar.app/Contents/Resources/TokenBar_TokenBarCore.bundle -type f -name "$observer.js")
+            cmp "Sources/TokenBarCore/Portal/$observer.js" "$bundled"
+          done
           plutil -extract TokenBarReleaseTag raw -o - TokenBar.app/Contents/Info.plist
           for binary in TokenBar.app/Contents/MacOS/TokenBar TokenBar.app/Contents/Helpers/tokenbar-helper; do
             architectures=$(lipo -archs "$binary")
@@ -189,3 +197,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+
+      - name: Verify the native Windows application with synthetic data
+        id: native
+        timeout-minutes: 20
+        run: pwsh -NoProfile -File ./Windows/scripts/Test-TokenBarNative.ps1
+
+      - name: Keep the native test report and synthetic panel captures
+        if: always() && steps.native.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TokenBar-native-checks-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/tokenbar-native-evidence/native-report.json
+            ${{ runner.temp }}/tokenbar-native-evidence/*.png
+          if-no-files-found: error
+          retention-days: 7

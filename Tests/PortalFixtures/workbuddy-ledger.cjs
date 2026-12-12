@@ -3,11 +3,8 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
 const path = require('node:path');
-const swift = fs.readFileSync(path.join(__dirname, '../../Sources/TokenBarCore/WorkBuddyPortalLedgerReader.swift'), 'utf8');
-const source = swift.match(/static let script = #"""\n([\s\S]*?)\n    """#/)[1]
-  .replace('\\#(WorkBuddyAccountConnection.portalURL.path)', '/profile/credits-usage')
-  .replace('\\#(detailsURL.path)', '/profile/plans-usage')
-  .replace('\\#(detailsURL.fragment!)', 'usage-detail');
+const source = fs.readFileSync(path.join(__dirname, "../../Sources/TokenBarCore/Portal/workbuddy-ledger.js"), "utf8");
+const balance = fs.readFileSync(path.join(__dirname, "../../Sources/TokenBarCore/Portal/workbuddy-balance.js"), "utf8");
 
 const origin = 'https://www.workbuddy.cn';
 const endpoint = origin + '/billing/meter/get-user-request-usage';
@@ -33,6 +30,7 @@ function simulate({recent = false, link = detailsURL, filter = false, dialogs = 
       this.status = status;
       this.responseURL = returnedURL;
       this.responseText = typeof data === 'string' ? data : JSON.stringify(data);
+      this.callbacks.get('load')?.();
       this.callbacks.get('loadend')?.();
     }
   }
@@ -58,6 +56,7 @@ function simulate({recent = false, link = detailsURL, filter = false, dialogs = 
   const location = {origin, pathname: recent ? '/profile/credits-usage' : detailsURL.pathname,
                             hash: recent ? '' : detailsURL.hash, search: ''};
   const window = {};
+  vm.runInNewContext(balance, {document, XMLHttpRequest, location, URL, window, getComputedStyle: node => node.style});
   vm.runInNewContext(source, {document, XMLHttpRequest, location, URL, window, getComputedStyle: node => node.style});
   function submit(query, data, {url = endpoint, method = 'POST', status, returnedURL} = {}) {
     const xhr = new XMLHttpRequest();
@@ -68,7 +67,27 @@ function simulate({recent = false, link = detailsURL, filter = false, dialogs = 
     assert.deepEqual(xhr.sendArgs, [body]);
     xhr.reply({status, data, returnedURL});
   }
-  return { actions, submit, read: (canOpen = false) => JSON.parse(window.__tokenBarReadWorkBuddyLedger(asOf, canOpen)) };
+  return { actions, submit, balance: () => JSON.parse(window.__tokenBarReadWorkBuddyCredits()),
+    read: (canOpen = false) => JSON.parse(window.__tokenBarReadWorkBuddyLedger(asOf, canOpen)) };
+}
+
+// WebView2 installs both observers at document start. A response belongs to only one.
+{
+  const url = origin + '/billing/meter/get-user-resource-summary';
+  const portal = simulate({recent:true});
+  const reply = {code:0, data:{TotalCredits:'3,480.44', SubscriptionPackageName:'Synthetic',
+    CreditGroups:[{Kind:'benefit', CycleRemainCapacity:'480.44'}], account:'PRIVATE FIXTURE'}};
+  portal.submit({}, reply, {url, returnedURL: 'https://example.com/login'});
+  assert.equal(portal.balance().summary, null);
+  portal.submit({}, reply, {url, returnedURL:url});
+  const state = portal.balance();
+  assert.equal(state.summary.remaining, 3480.44);
+  assert.deepEqual(state.summary.groups, [{kind:'benefit',remaining:480.44}]);
+  assert(!JSON.stringify(state).includes("PRIVATE FIXTURE"));
+  assert.equal(portal.read(), null);
+  portal.submit({}, {}, {url, returnedURL:url, status:401});
+  assert.equal(portal.balance().needsLogin, true);
+  assert.equal(portal.balance().summary, null);
 }
 
 const row = (id, time, credit, appType = 'codebuddy') => ({

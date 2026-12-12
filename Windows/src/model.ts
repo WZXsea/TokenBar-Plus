@@ -1,5 +1,6 @@
 import { generationSample } from "./performance";
 import { snapshotSources } from "./merge";
+import type { WorkBuddyCredits } from "./workbuddy";
 
 export const platformNames = {
   codex: "Codex", claude: "Claude Code", grok: "Grok Build", antigravity: "Antigravity",
@@ -100,6 +101,8 @@ export interface Dashboard {
   remoteSnapshots: Remote[]; syncStatus: string;
   speeds?: Partial<Record<Platform, SpeedReport>>;
   update?: { tag: string; notes: string; assetName: string } | null; updateStatus?: string;
+  credits?: WorkBuddyCredits | null;
+  workbuddyConnected?: boolean; workbuddyLoading?: boolean; workbuddyStatus?: string;
 }
 export interface Remote { deviceId: string; deviceName: string; snapshot: Snapshot }
 export const zeroTokens = (): Tokens => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 });

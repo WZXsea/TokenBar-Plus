@@ -55,6 +55,7 @@ pub(super) fn record(
                 && old.zone == zone
                 && old.window_end_ms.abs_diff(end_ms) <= WINDOW_TOLERANCE_MS
                 && (start_ms..end_ms).contains(&old.last_observation_ms)
+                && old.last_observation_ms <= now_ms
                 && sample_ms < old.window_end_ms
                 && (0.0..=100.0).contains(&old.high_water)
         })
@@ -70,6 +71,10 @@ pub(super) fn record(
         return;
     };
 
+    if sample_ms < tracking.last_observation_ms {
+        quota.weekly_day_tracking = Some(tracking);
+        return;
+    }
     if sample_ms > tracking.last_observation_ms {
         let increment = used - tracking.high_water;
         if increment > 0.0 {

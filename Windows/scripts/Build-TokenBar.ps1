@@ -11,6 +11,31 @@ New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 $logPath = Join-Path $logDirectory ('windows-build-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
 Start-Transcript -Path $logPath | Out-Null
 try {
+    $packageLock = Get-Content -LiteralPath (Join-Path $repositoryRoot 'Package.resolved') -Raw | ConvertFrom-Json
+    $box2dPin = @($packageLock.pins | Where-Object { $_.identity -eq 'box2d' })
+    if ($box2dPin.Count -ne 1 -or $box2dPin[0].state.version -ne '3.2.0' -or
+        $box2dPin[0].location -ne 'https://github.com/erincatto/box2d.git' -or
+        $box2dPin[0].state.revision -notmatch '^[0-9a-f]{40}$') {
+        throw 'Package.resolved must pin the official Box2D 3.2.0 source.'
+    }
+    $box2dRevision = $box2dPin[0].state.revision
+    $box2dDirectory = Join-Path $repositoryRoot ".build/windows/box2d/$box2dRevision"
+    New-Item -ItemType Directory -Force -Path $box2dDirectory | Out-Null
+    if (-not (Test-Path -LiteralPath (Join-Path $box2dDirectory '.git'))) {
+        & git -C $box2dDirectory init --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Box2D checkout initialization failed.' }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $box2dDirectory 'LICENSE') -PathType Leaf)) {
+        & git -C $box2dDirectory fetch --quiet --depth=1 'https://github.com/erincatto/box2d.git' $box2dRevision
+        if ($LASTEXITCODE -ne 0) { throw 'Fetching the pinned Box2D revision failed.' }
+        & git -C $box2dDirectory checkout --quiet --detach $box2dRevision
+        if ($LASTEXITCODE -ne 0) { throw 'Checking out the pinned Box2D revision failed.' }
+    }
+    $box2dHead = & git -C $box2dDirectory rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $box2dHead -cne $box2dRevision) { throw 'Box2D checkout revision does not match Package.resolved.' }
+    $box2dChanges = & git -C $box2dDirectory status --porcelain --untracked-files=all -- src include LICENSE
+    if ($LASTEXITCODE -ne 0 -or $box2dChanges) { throw 'The pinned Box2D source checkout has local changes.' }
+
     Push-Location $projectRoot
     try {
         & cargo build --manifest-path ../Helper/Cargo.toml --release --locked

@@ -265,3 +265,51 @@ input[type=checkbox] { flex: 0 0 16px; width: 16px; height: 16px; margin: 0; acc
 .release-summary { padding: 5px 4px; border-bottom: 1px solid var(--border); margin: 4px 0; }
 .release-summary .section-title { margin: 0; align-items: center; }
 .release-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; padding: 4px 0; }
+.workbuddy-section .dash-summary { padding-bottom: 5px; }
+.wb-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 0 0 3px; }
+.wb-controls button { color: var(--muted); padding: 3px 6px; }
+.wb-controls button:first-child { color: var(--accent); }
+.wb-status, .wb-empty { padding: 2px 0; overflow-wrap: anywhere; }
+.wb-scene { position: relative; display: grid; grid-template-columns: 97px minmax(0, 1fr); gap: 9px; }
+.wb-hourglass { display: block; width: 97px; padding: 0; border: 0; align-self: end; }
+.wb-hourglass:hover { background: transparent; }
+.wb-hourglass canvas { display: block; width: 100%; height: auto; }
+.wb-readouts { min-width: 0; display: flex; flex-direction: column; margin-bottom: 30px; }
+.wb-face { display: flex; align-items: flex-end; position: relative; text-align: left; padding: 0 0 3px; min-width: 0; width: 100%; height: var(--face-height, 43px); margin-bottom: 28px; border: 0; }
+.wb-face:hover, .wb-face:disabled { background: none; opacity: 1; }
+.wb-face-hint { flex: 0 0 auto; padding: 0 1px 0 4px; align-self: center; }
+.wb-face-ink { flex: 1; min-width: 0; mask-size: 100% 100%; }
+.wb-total, .wb-spent { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; font-size: 10px; min-width: 0; }
+.wb-total-number, .wb-spent-number { margin-left: auto; font-size: 22px; font-weight: 550; letter-spacing: -.03em; }
+.wb-spent-number { font-size: 18px; }
+.wb-number { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-fraction { font-size: max(8px, .68em); }
+.wb-composition { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 3px; align-items: end; }
+.wb-part { min-width: 0; text-align: center; font-size: 13px; }
+.wb-part-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.wb-part-name .wb-source-dot { margin-right: 3px; }
+.wb-part-values { display: flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.wb-part-percent { font-size: 10px; }
+.wb-composition.compact .wb-part { font-size: 10px; height: 25px; }
+.wb-composition.compact .wb-part-values { flex-direction: row; justify-content: center; gap: 3px; }
+.wb-composition.compact .wb-part-name, .wb-composition.compact .wb-part-percent { font-size: 9px; }
+.wb-source-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; }
+.wb-leaders { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.wb-leader-line, .wb-leader-outline { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.wb-leader-line { stroke: #fff; stroke-width: 1.15; }
+.wb-leader-outline { stroke: color-mix(in srgb, #000, transparent 58%); stroke-width: 2.15; }
+.wb-leader-dot { fill: #fff; stroke: color-mix(in srgb, #000, transparent 58%); stroke-width: .55; }
+.wb-sand-status:not(:empty) { margin-bottom: 3px; }
+.wb-expiry { padding: 0 0 4px; }
+.wb-ledger { border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 5px 0; }
+.wb-ledger .section-title { margin: 0 0 3px; }
+.wb-ledger h3 { font-size: 11px; font-weight: 600; margin: 0; }
+.wb-ledger-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; }
+.wb-ledger-day { display: flex; min-width: 0; flex-direction: column; align-items: center; gap: 1px; padding: 2px; font-size: 11px; }
+.wb-ledger-day > span:first-child { font-size: 9px; }
+.wb-ledger-day.current { background: color-mix(in srgb, var(--accent), transparent 87%); border-radius: 4px; }
+.wb-ledger-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1px 5px; font-size: 9px; margin-top: 4px; }
+.wb-groups .quota-reset-summary { color: var(--muted); }
+.wb-group { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; gap: 5px; align-items: baseline; padding: 4px 2px; font-size: 11px; }
+.wb-group + .wb-group { border-top: 1px solid var(--border); }
+.wb-group p { font-size: 10px; }
