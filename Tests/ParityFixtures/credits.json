@@ -1,0 +1,97 @@
+{
+  "steps": [
+    {
+      "name": "last millisecond and two simultaneous charges",
+      "request": {
+        "accountScope": "A", "statisticsTimeZone": "utc", "nowMs": 1735776000000,
+        "sample": {"balance": 100.125, "sampledAtMs": 1735775999999},
+        "observation": {
+          "accountScope": "A", "coveredFromMs": 1735689600000, "asOfMs": 1735775999999,
+          "events": [
+            {"atMs": 1735775999999, "charged": 3.125},
+            {"atMs": 1735775999999, "charged": 2},
+            {"atMs": 1735776000000, "charged": 99}
+          ]
+        }
+      },
+      "expected": {
+        "balance": 100.125, "baseline": 100.125, "isCurrentDay": false,
+        "intervalCount": 1, "eventCount": 2,
+        "days": [
+          {"date": "2025-01-01", "amount": 5.125, "coverage": "complete"},
+          {"date": "2025-01-02", "amount": null, "coverage": "unknown"}
+        ]
+      }
+    },
+    {
+      "name": "adjacent midnight resets baseline",
+      "request": {
+        "accountScope": "A", "statisticsTimeZone": "utc", "nowMs": 1735776001000,
+        "sample": {"balance": 90.25, "sampledAtMs": 1735776000000},
+        "observation": {
+          "accountScope": "A", "coveredFromMs": 1735776000000, "asOfMs": 1735776000500,
+          "events": [{"atMs": 1735776000000, "charged": 5}]
+        }
+      },
+      "expected": {
+        "balance": 90.25, "baseline": 90.25, "isCurrentDay": true,
+        "intervalCount": 1, "eventCount": 3,
+        "days": [
+          {"date": "2025-01-01", "amount": 5.125, "coverage": "complete"},
+          {"date": "2025-01-02", "amount": 5.0, "coverage": "complete"}
+        ]
+      }
+    },
+    {
+      "name": "overlap corrects charges, top-up preserves baseline",
+      "request": {
+        "accountScope": "A", "statisticsTimeZone": "utc", "nowMs": 1735776002000,
+        "sample": {"balance": 120.0, "sampledAtMs": 1735776002000},
+        "observation": {
+          "accountScope": "A", "coveredFromMs": 1735776000000, "asOfMs": 1735776002000,
+          "events": [{"atMs": 1735776000000, "charged": 6.0625}]
+        }
+      },
+      "expected": {
+        "balance": 120.0, "baseline": 90.25, "isCurrentDay": true,
+        "intervalCount": 1, "eventCount": 3,
+        "days": [{"date": "2025-01-02", "amount": 6.0625, "coverage": "complete"}]
+      }
+    },
+    {
+      "name": "stale sample and a gap before a covered empty day",
+      "request": {
+        "accountScope": "A", "statisticsTimeZone": "utc", "nowMs": 1735948800000,
+        "sample": {"balance": 4, "sampledAtMs": 1735776001000},
+        "observation": {
+          "accountScope": "A", "coveredFromMs": 1735948800000, "asOfMs": 1735948800000, "events": []
+        }
+      },
+      "expected": {
+        "balance": 120.0, "baseline": 90.25, "isCurrentDay": false,
+        "intervalCount": 2, "eventCount": 3,
+        "days": [
+          {"date": "2025-01-02", "amount": 6.0625, "coverage": "partial"},
+          {"date": "2025-01-03", "amount": null, "coverage": "unknown"},
+          {"date": "2025-01-04", "amount": 0.0, "coverage": "complete"}
+        ]
+      }
+    },
+    {
+      "name": "account switch ignores late ledger",
+      "request": {
+        "accountScope": "B", "statisticsTimeZone": "utc", "nowMs": 1735948800000,
+        "sample": {"balance": 0, "sampledAtMs": 1735948800000},
+        "observation": {
+          "accountScope": "A", "coveredFromMs": 1735948800000, "asOfMs": 1735948800000,
+          "events": [{"atMs": 1735948800000, "charged": 42}]
+        }
+      },
+      "expected": {
+        "balance": 0.0, "baseline": 0.0, "isCurrentDay": true,
+        "intervalCount": 0, "eventCount": 0,
+        "days": [{"date": "2025-01-04", "amount": null, "coverage": "unknown"}]
+      }
+    }
+  ]
+}

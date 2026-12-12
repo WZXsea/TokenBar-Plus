@@ -38,7 +38,7 @@ use tokenbar_helper::workbuddy;
 use tokenbar_helper::zcode::{parse_local_zcode_messages, load_zcode_session_titles, extract_request_detail as extract_zcode_request_detail, LocalParseOptions as ZCodeParseOptions};
 
 const DEFAULT_DAYS: usize = 30;
-const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--custom-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper serve\n       tokenbar-helper price-quote --platform codex|claude|grok|antigravity|zcode|workbuddy --model ID --service-tier standard|fast [--home-dir PATH] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|zcode|workbuddy] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]";
+const USAGE: &str = "usage: tokenbar-helper [--days COUNT] [--end-date YYYY-MM-DD] [--home-dir PATH] [--statistics-timezone utc|local] [--weekly-reset-ms MS] [--claude-weekly-reset-ms MS] [--grok-weekly-reset-ms MS] [--antigravity-weekly-reset-ms MS] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--custom-pricing-json PATH] [--memory-database PATH] [--offline-pricing]\n       tokenbar-helper credit-summary\n       tokenbar-helper serve\n       tokenbar-helper price-quote --platform codex|claude|grok|antigravity|zcode|workbuddy --model ID --service-tier standard|fast [--home-dir PATH] [--openai-pricing-markdown PATH] [--anthropic-pricing-markdown PATH] [--openrouter-pricing-json PATH] [--offline-pricing]\n       tokenbar-helper request-detail [--platform codex|claude|grok|antigravity|zcode|workbuddy] --session-path PATH --start-ms MS --end-ms MS\n       tokenbar-helper memory-receiver --database PATH [--status-file PATH] [--port PORT] [--parent-pid PID]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotConfig {
@@ -97,6 +97,7 @@ struct PriceQuoteConfig {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    CreditSummary,
     Serve,
     Snapshot(SnapshotConfig),
     PriceQuote(PriceQuoteConfig),
@@ -111,6 +112,17 @@ struct CodexAuthConfig {
 
 fn main() -> Result<(), Box<dyn Error>> {
     match parse_args(env::args_os().skip(1))? {
+        Command::CreditSummary => {
+            use std::io::Read;
+            const LIMIT: u64 = 4 * 1024 * 1024;
+            let mut input = Vec::new();
+            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
+            if input.len() as u64 > LIMIT {
+                return Err("credit-summary input too large".into());
+            }
+            let request = serde_json::from_slice(&input).map_err(|_| "invalid credit-summary input")?;
+            write_json(&tokenbar_helper::credits::summarize(request)?)
+        }
         Command::Serve => run_serve(),
         Command::Snapshot(config) => run_snapshot(config),
         Command::PriceQuote(config) => write_json(&automatic_price_quote(&config)),
@@ -513,6 +525,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         return Ok(Command::Snapshot(SnapshotConfig::default()));
     };
 
+    if first.to_str() == Some("credit-summary") {
+        return if args.next().is_none() {
+            Ok(Command::CreditSummary)
+        } else {
+            Err("credit-summary reads one JSON request from stdin".into())
+        };
+    }
     if first.to_str() == Some("serve") {
         return if args.next().is_none() { Ok(Command::Serve) } else { Err("serve reads snapshot argument arrays from stdin".to_string()) };
     }
