@@ -419,7 +419,13 @@ pub(super) fn model(dashboard: &Dashboard) -> Model {
                     }
                     Metric::TodayCost => crate::sync::displayed_cost(dashboard, platform)
                         .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                        .map(|cost| format!("${cost:.2}")),
+                        .map(|cost| {
+                            if cost > 0.0 && cost < 0.01 {
+                                "<$0.01".into()
+                            } else {
+                                format!("${cost:.2}")
+                            }
+                        }),
                     Metric::Credits => (platform == "workbuddy")
                         .then(|| dashboard.credit_balance())
                         .flatten()

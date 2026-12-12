@@ -77,15 +77,18 @@ validate_existing_app_target() {
 
 validate_existing_app_target "$APP_PATH"
 
-swift build --package-path "$ROOT" -c "$CONFIGURATION" --product TokenBar
-SWIFT_BIN_DIR="$(swift build --package-path "$ROOT" -c "$CONFIGURATION" --show-bin-path)"
-
-CARGO_ENCODED_RUSTFLAGS="$RUST_BUILD_FLAGS" cargo build \
-  --manifest-path "$ROOT/Helper/Cargo.toml" \
-  --target-dir "$RUST_TARGET_DIR" \
-  --locked \
-  --release \
-  --bin tokenbar-helper
+swift_build=(swift build --package-path "$ROOT" -c "$CONFIGURATION")
+rust_build=(cargo build --manifest-path "$ROOT/Helper/Cargo.toml" --target-dir "$RUST_TARGET_DIR"
+  --locked --release --bin tokenbar-helper)
+rust_bin_dir="$RUST_TARGET_DIR/release"
+if [[ "${TOKENBAR_MACOS_ARCH:-}" == arm64 && "$(uname -m)" == x86_64 ]]; then
+  swift_build+=(--triple arm64-apple-macosx14.0)
+  rust_build+=(--target aarch64-apple-darwin)
+  rust_bin_dir="$RUST_TARGET_DIR/aarch64-apple-darwin/release"
+fi
+"${swift_build[@]}" --product TokenBar
+SWIFT_BIN_DIR="$("${swift_build[@]}" --show-bin-path)"
+CARGO_ENCODED_RUSTFLAGS="$RUST_BUILD_FLAGS" "${rust_build[@]}"
 
 STAGING_ROOT="$(mktemp -d "$APP_PARENT/.tokenbar-package.XXXXXX")"
 STAGING_PATH="$STAGING_ROOT/$APP_BASENAME"
@@ -105,13 +108,7 @@ cp "$ROOT/Resources/Info.plist" "$STAGING_PATH/Contents/Info.plist"
 plutil -replace TokenBarReleaseTag -string "$RELEASE_TAG" "$STAGING_PATH/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "${RELEASE_VERSION%%[-+]*}" "$STAGING_PATH/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$STAGING_PATH/Contents/Resources/AppIcon.icns"
-for bundle in TokenBar_TokenBar.bundle TokenBar_TokenBarCore.bundle; do
-  if [[ ! -d "$SWIFT_BIN_DIR/$bundle" ]]; then
-    echo "Missing TokenBar resource bundle: $SWIFT_BIN_DIR/$bundle" >&2
-    exit 1
-  fi
-  cp -R "$SWIFT_BIN_DIR/$bundle" "$STAGING_PATH/Contents/Resources/"
-done
+bash "$ROOT/Scripts/copy_swift_resources.sh" "$SWIFT_BIN_DIR" "$STAGING_PATH/Contents/Resources"
 for notice in LICENSE THIRD_PARTY_NOTICES.md; do
   if [[ -f "$ROOT/$notice" ]]; then
     cp "$ROOT/$notice" "$STAGING_PATH/Contents/Resources/$notice"
@@ -128,7 +125,7 @@ if [[ -n "$BUNDLE_DISPLAY_NAME" ]]; then
   plutil -replace CFBundleName -string "$BUNDLE_DISPLAY_NAME" "$STAGING_PATH/Contents/Info.plist"
 fi
 cp "$SWIFT_BIN_DIR/TokenBar" "$STAGING_PATH/Contents/MacOS/TokenBar"
-cp "$RUST_TARGET_DIR/release/tokenbar-helper" "$STAGING_PATH/Contents/Helpers/tokenbar-helper"
+cp "$rust_bin_dir/tokenbar-helper" "$STAGING_PATH/Contents/Helpers/tokenbar-helper"
 chmod 755 \
   "$STAGING_PATH/Contents/MacOS/TokenBar" \
   "$STAGING_PATH/Contents/Helpers/tokenbar-helper"

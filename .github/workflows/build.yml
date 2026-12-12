@@ -46,9 +46,9 @@ jobs:
 
   macos:
     name: macOS arm64
-    # Use a second Apple Silicon pool for development builds during macOS 26
-    # queue shortages. Reruns and main keep the latest stable toolchain.
-    runs-on: ${{ startsWith(github.ref, 'refs/heads/codex/') && github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    # Test natively on the host, then package both executables for Apple Silicon.
+    # The Intel pool keeps development builds available during arm64 shortages.
+    runs-on: ${{ startsWith(github.ref, 'refs/heads/codex/') && github.run_attempt == 1 && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 40
     steps:
       - name: Check out sources
@@ -63,9 +63,9 @@ jobs:
 
       - name: Show build toolchain
         run: |
-          if [[ "$(sw_vers -productVersion)" == 15.* ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          uname -m
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            rustup target add aarch64-apple-darwin
           fi
           xcodebuild -version
           swift --version
@@ -92,6 +92,7 @@ jobs:
       - name: Build and verify the signed arm64 app
         env:
           CODESIGN_IDENTITY: '-'
+          TOKENBAR_MACOS_ARCH: arm64
         run: |
           if [[ "$GITHUB_REF" == refs/heads/codex/* ]]; then
             export TOKENBAR_RELEASE_TAG="v$(node -p "require('./Windows/package.json').version")"

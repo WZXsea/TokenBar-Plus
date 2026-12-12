@@ -255,6 +255,10 @@ build_swift_arch() {
     --triple "$triple" --show-bin-path)"
   [[ -x "$bin_dir/$SWIFT_PRODUCT" ]] || die "missing Swift $arch executable"
   cp "$bin_dir/$SWIFT_PRODUCT" "$THIN_DIR/$SWIFT_PRODUCT-$arch"
+  # Both architectures use the same localized assets and portal observers.
+  if [[ "$arch" == arm64 ]]; then
+    bash "$ROOT/Scripts/copy_swift_resources.sh" "$bin_dir" "$APP_PATH/Contents/Resources"
+  fi
 }
 
 build_rust_arch() {

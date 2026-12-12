@@ -170,7 +170,10 @@ export function displayedBuckets(tokens: Tokens) {
     {id:"reasoning", label:"推理", value:tokens.reasoning},
   ];
 }
-export function cost(value: number): string { return Number.isFinite(value) ? "~$" + value.toFixed(2) : "—"; }
+export function cost(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "—";
+  return value > 0 && value < .01 ? "<$0.01" : "~$" + value.toFixed(2);
+}
 function menuCost(amount: number, reported: boolean): string {
   if (!Number.isFinite(amount) || amount < 0 || (amount === 0 && !reported)) return "—";
   if (amount > 0 && amount < 0.01) return "<$0.01";

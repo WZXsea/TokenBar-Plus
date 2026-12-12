@@ -400,10 +400,10 @@ function loadYearHistory() {
   const now = Date.now();
   const key = yearHistoryKey(data, statisticsTimeZone(), now);
   const cached = yearHistory?.scope === key.scope ? yearHistory : undefined;
-  if (yearRequest) return cached;
+  if (!panelOpen || document.hidden || yearRequest) return cached;
   const delay = yearHistoryDelay(key, cached, now);
   if (delay) {
-    if (panelOpen && !document.hidden) yearReloadTimer = setTimeout(render, delay);
+    yearReloadTimer = setTimeout(render, delay);
     return cached;
   }
   yearRequest = key;
@@ -413,7 +413,7 @@ function loadYearHistory() {
     yearHistory = { ...key, checkedAt: Date.now(), snapshot: cached?.snapshot, error: String(error) };
   }).finally(() => {
     yearRequest = undefined;
-    if (view === "dashboard" && chartRange === 12) render();
+    if (panelOpen && !document.hidden && view === "dashboard" && chartRange === 12) render();
   });
   return cached;
 }

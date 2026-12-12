@@ -11,9 +11,20 @@ $expected = Join-Path $env:RUNNER_TEMP 'TokenBarInstalled'
 if ([IO.Path]::GetFullPath($InstallDirectory) -ne $expected) { throw 'Unexpected installation directory.' }
 $exe = Join-Path $expected 'tokenbar-windows.exe'
 $built = Join-Path $PSScriptRoot '../src-tauri/target/release/tokenbar-windows.exe'
-if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
-    throw 'Installed app differs from the release build.'
+# Tauri CLI 2.11.4 patches the first bundle-type marker for NSIS, then restores
+# the source EXE. Reproduce exactly that change in memory before comparing hashes.
+# https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.4/crates/tauri-bundler/src/bundle.rs#L86-L92
+$expectedBytes = [IO.File]::ReadAllBytes($built)
+$marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+$offset = [Text.Encoding]::ASCII.GetString($expectedBytes).IndexOf($marker, [StringComparison]::Ordinal)
+if ($offset -lt 0) { throw 'Missing Tauri bundle-type marker in the release application.' }
+[Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS').CopyTo($expectedBytes, $offset)
+$expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expectedBytes))
+if ($expectedHash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+    throw 'Installed application differs beyond the Tauri NSIS marker.'
 }
+Write-Host "PASS Installed executable SHA-256 $expectedHash matches the NSIS build."
+$expectedBytes = $null
 $contents = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
 if ($contents -match 'test_lifecycle_action|test_portal_sample|TOKENBAR_VERIFICATION_ID') {
     throw 'Test commands reached the public executable.'

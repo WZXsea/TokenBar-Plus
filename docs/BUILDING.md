@@ -1,6 +1,6 @@
 # 构建与验证
 
-本分支沿用上游的 Swift macOS 客户端与 Rust helper。以下命令从仓库根目录运行。macOS 最低部署目标为 14；当前改进版在 Apple Silicon 上完成构建与测试。
+本文介绍 macOS 14 及以上系统的构建流程。Windows x64 的开发环境、安装器与 WebView2 验收见 [Windows 指南](../Windows/README.md)。请从仓库根目录执行以下命令。
 
 ## 标准构建
 
@@ -14,9 +14,21 @@ cargo test --manifest-path Helper/Cargo.toml --locked
 ./Scripts/package_app.sh
 ```
 
-生成的 `TokenBar.app` 位于仓库根目录，包含 helper 与第三方许可证。将其复制到应用程序目录后启动。应用的显示名称与 bundle ID 沿用 TokenBar；本分支适合作为现有 TokenBar 的替换版本。
+生成的 `TokenBar.app` 位于仓库根目录，包含 Helper、SwiftPM 界面资源、WorkBuddy 页面读取脚本和第三方许可证。运行 `bash Scripts/install_app.sh` 后用 `open -a /Applications/TokenBar.app` 启动。应用沿用 TokenBar 的名称和 bundle ID。
 
-`package_app.sh` 默认创建当前主机架构的 ad-hoc 签名开发构建。正式对外分发可使用上游保留的 `Scripts/release_app.sh`，配置 Developer ID 和 Apple 公证；完整参数见 [上游说明](https://github.com/wuruoye/TokenBar#build-and-run)。
+`package_app.sh` 默认创建当前主机架构的开发构建。Intel 主机安装 `aarch64-apple-darwin` Rust 目标后，可以设置 `TOKENBAR_MACOS_ARCH=arm64` 交叉编译 Apple Silicon 应用。正式对外分发使用 `Scripts/release_app.sh`，需配置 Developer ID 和 Apple 公证。两种打包方式都通过 [资源复制脚本](../Scripts/copy_swift_resources.sh) 放入界面及核心资源包。
+
+## 双端开发构建
+
+[GitHub Actions](../.github/workflows/build.yml) 分别执行 Linux 共享组件检查、macOS 测试与打包、Windows 原生验证及 Windows 安装器验证。开发分支首次执行时，macOS 作业在 Intel 主机运行测试并交叉编译 arm64，在打包后检查两个可执行文件的架构、签名和脚本内容。重新运行时使用原生 Apple Silicon 主机。开发包的版本来自 `Windows/package.json`，按提交 SHA 区分各次归档。
+
+本机验证积分跨进程计算时，先构建 Helper，再显式指定本次要验证的程序。JS 样本覆盖余额和账单分页，Swift 测试另外检查缺页、换号及同一时刻的记录。
+
+```bash
+cargo build --manifest-path Helper/Cargo.toml --bin tokenbar-helper --locked
+TOKENBAR_TEST_HELPER="$PWD/Helper/target/debug/tokenbar-helper" swift test
+node Tests/PortalFixtures/workbuddy-ledger.cjs
+```
 
 ## 更新检查与发行标签
 

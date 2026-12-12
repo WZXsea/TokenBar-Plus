@@ -165,6 +165,9 @@ impl Client {
         if self.dirty {
             if let Some(saved) = self.saved.as_ref() {
                 saved.save(dir)?;
+                if let Some(scope) = self.scope {
+                    let _ = fs::remove_file(profile(dir, scope).with_extension("pending"));
+                }
             }
             self.dirty = false;
         }
@@ -216,8 +219,10 @@ fn retire(app: &AppHandle, dir: &Path, scope: Uuid) {
     if !folder.is_dir() {
         return;
     }
-    // Only profiles explicitly retired by this app can be retried on startup.
-    let _ = fs::write(folder.with_extension("retired"), []);
+    // A pending login already carries a durable marker for interrupted cleanup.
+    if !folder.with_extension("pending").exists() {
+        let _ = fs::write(folder.with_extension("retired"), []);
+    }
     erase_profile(folder);
 }
 
@@ -229,7 +234,11 @@ fn pending_profiles(dir: &Path, current: Option<Uuid>) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
-            let scope = Uuid::parse_str(name.to_str()?.strip_suffix(".retired")?).ok()?;
+            let name = name.to_str()?;
+            let id = name
+                .strip_suffix(".retired")
+                .or_else(|| name.strip_suffix(".pending"))?;
+            let scope = Uuid::parse_str(id).ok()?;
             (Some(scope) != current && entry.file_type().ok()?.is_file())
                 .then(|| profile(dir, scope))
         })
@@ -247,6 +256,7 @@ fn erase_profile(folder: PathBuf) {
                 }
             }
             let _ = tokio::fs::remove_file(folder.with_extension("retired")).await;
+            let _ = tokio::fs::remove_file(folder.with_extension("pending")).await;
             return;
         }
         crate::diagnostics::record("workbuddy-profile-cleanup-pending", serde_json::json!({}));
@@ -291,6 +301,9 @@ pub async fn disconnect_workbuddy(app: AppHandle) -> Result<(), String> {
 fn login_window(app: &AppHandle, dir: &Path, scope: Uuid) -> Result<WebviewWindow, String> {
     let profile_dir = profile(dir, scope);
     fs::create_dir_all(&profile_dir).map_err(|_| "无法创建独立的 WorkBuddy 登录目录。")?;
+    // Reclaim an interrupted login without scanning unrelated browser profiles.
+    fs::write(profile_dir.with_extension("pending"), [])
+        .map_err(|_| "无法保存本机 WorkBuddy 登录状态。")?;
     let owner = app.clone();
     let window = WebviewWindowBuilder::new(
         app,
@@ -467,9 +480,10 @@ impl Page {
         expression: &str,
     ) -> Result<Option<T>, &'static str> {
         let (tx, mut rx) = mpsc::channel(1);
-        // Only return the observer's reduced fields. Do not export a request, response, cookie or DOM.
+        // Keep the observer's JSON text intact. WebView2 serializes a JS object
+        // again and can turn 13-digit integer timestamps into floats ending in .0.
         window.eval_with_callback(
-            format!("(() => {{ const data = {expression}; return data ? JSON.parse(data) : null; }})()"),
+            format!("(() => {{ const data = {expression}; return typeof data === 'string' ? data : null; }})()"),
             move |encoded| { let _ = tx.try_send(encoded); }
         ).map_err(|_| UNAVAILABLE)?;
         let encoded = timeout(Duration::from_secs(3), rx.recv())
@@ -479,16 +493,24 @@ impl Page {
         if window.url().ok().as_ref() != Some(url) {
             return Ok(None);
         }
-        if encoded.len() > MAX_RESPONSE {
-            return Err(INVALID);
-        }
-        if encoded.is_empty() || encoded == "null" {
-            return Ok(None);
-        }
-        serde_json::from_str(&encoded)
-            .map(Some)
-            .map_err(|_| INVALID)
+        decode_observer(&encoded)
     }
+}
+
+fn decode_observer<T: serde::de::DeserializeOwned>(
+    encoded: &str,
+) -> Result<Option<T>, &'static str> {
+    if encoded.is_empty() || encoded == "null" {
+        return Ok(None);
+    }
+    if encoded.len() > 2 * MAX_RESPONSE + 2 {
+        return Err(INVALID);
+    }
+    let text = serde_json::from_str::<String>(encoded).map_err(|_| INVALID)?;
+    if text.len() > MAX_RESPONSE {
+        return Err(INVALID);
+    }
+    serde_json::from_str(&text).map(Some).map_err(|_| INVALID)
 }
 
 // Open a real, offline secondary WebView2 controller to test profile selection.
@@ -856,6 +878,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webview2_keeps_millisecond_timestamps_in_the_observers_own_json_text() {
+        let text = r#"{"coveredFrom":1796405746326,"coveredThrough":1797096946326,"rows":[{"timestamp":1797096946325,"charged":0.125}],"finished":true}"#;
+        let wire = serde_json::to_string(text).unwrap();
+        let mut page = decode_observer::<LedgerPage>(&wire).unwrap().unwrap();
+        let observation = page.observation(Uuid::new_v4(), 1797096946326).unwrap();
+        assert_eq!(observation.covered_from_ms, 1796405746326);
+        assert_eq!(observation.as_of_ms, 1797096946326);
+        assert_eq!(observation.events[0].at_ms, 1797096946325);
+        assert_eq!(observation.events[0].charged, 0.125);
+        assert!(decode_observer::<LedgerPage>("null").unwrap().is_none());
+        assert!(decode_observer::<LedgerPage>(r#"{"coveredFrom":1796405746326.0}"#).is_err());
+        assert!(decode_observer::<LedgerPage>(r#""not JSON""#).is_err());
+    }
+
+    #[test]
     fn cleanup_retries_explicit_retirements_only() {
         let dir = tempfile::tempdir().unwrap();
         let active = Uuid::new_v4();
@@ -870,6 +907,29 @@ mod tests {
             pending_profiles(dir.path(), Some(active)),
             vec![profile(dir.path(), old)]
         );
+    }
+
+    #[test]
+    fn unfinished_login_is_reclaimed_but_the_restored_profile_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Uuid::new_v4();
+        let path = profile(dir.path(), scope);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.with_extension("pending"), []).unwrap();
+        assert_eq!(pending_profiles(dir.path(), None), vec![path.clone()]);
+        assert!(pending_profiles(dir.path(), Some(scope)).is_empty());
+        #[cfg(windows)]
+        {
+            let mut client = Client {
+                scope: Some(scope),
+                saved: Some(Saved::pending(scope)),
+                dirty: true,
+                ..Default::default()
+            };
+            client.persist(dir.path()).unwrap();
+            assert!(pending_profiles(dir.path(), None).is_empty());
+            assert!(path.is_dir());
+        }
     }
 
     #[cfg(windows)]

@@ -410,8 +410,15 @@ fn merge_rollouts(rows: &mut Vec<UnifiedMessage>, mut rollouts: Vec<UnifiedMessa
                 .push(i);
         }
     }
-    for message in rollouts {
-        let mut best = None;
+    // Directory iteration order is undefined. Use stable IDs for ambiguous
+    // mirrors and keep the closest end timestamp first within each search.
+    rollouts.sort_by(|a, b| {
+        a.dedup_key
+            .cmp(&b.dedup_key)
+            .then(a.timestamp.cmp(&b.timestamp))
+    });
+    let candidates = |message: &UnifiedMessage, visited: &[usize], pass: usize| {
+        let mut choices = Vec::new();
         for (kind, time) in times(&message).into_iter().enumerate() {
             let second = time.div_euclid(1000);
             for &i in (second - 1..=second + 1)
@@ -419,25 +426,54 @@ fn merge_rollouts(rows: &mut Vec<UnifiedMessage>, mut rollouts: Vec<UnifiedMessa
                 .flatten()
             {
                 let row = &rows[i];
-                if !matched[i]
+                if visited[i] != pass
                     && times(row)[kind].abs_diff(time) <= 1000
                     && row.physical_session_id == message.physical_session_id
                     && row.model_id == message.model_id
                     && row.tokens == message.tokens
                 {
-                    let score = (row.timestamp.abs_diff(message.timestamp), i);
-                    if best.is_none_or(|old| score < old) {
-                        best = Some(score);
-                    }
+                    choices.push((row.timestamp.abs_diff(message.timestamp), i));
                 }
             }
         }
-        if let Some((_, i)) = best {
-            matched[i] = true;
-        } else {
-            rows.push(message);
+        choices.sort_unstable();
+        choices.dedup();
+        choices
+    };
+    // Reassign an earlier ambiguous match if a later mirror needs its only
+    // candidate. A breadth-first search avoids recursion for long overlap chains.
+    let mut owner: Vec<Option<usize>> = vec![None; rows.len()];
+    let mut visited = vec![usize::MAX; rows.len()];
+    let mut parent: Vec<Option<(usize, usize)>> = vec![None; rollouts.len()];
+    let mut queue = std::collections::VecDeque::new();
+    let mut covered = vec![false; rollouts.len()];
+    for start in 0..rollouts.len() {
+        queue.clear();
+        queue.push_back(start);
+        'search: while let Some(probe) = queue.pop_front() {
+            for (_, row) in candidates(&rollouts[probe], &visited, start) {
+                visited[row] = start;
+                if let Some(previous) = owner[row] {
+                    parent[previous] = Some((probe, row));
+                    queue.push_back(previous);
+                    continue;
+                }
+                let mut edge = Some((probe, row));
+                while let Some((mirror, db)) = edge {
+                    owner[db] = Some(mirror);
+                    edge = parent[mirror];
+                }
+                covered[start] = true;
+                break 'search;
+            }
         }
     }
+    rows.extend(
+        rollouts
+            .into_iter()
+            .zip(covered)
+            .filter_map(|(row, covered)| (!covered).then_some(row)),
+    );
 }
 
 pub fn parse_local_zcode_messages(
@@ -757,6 +793,25 @@ mod tests {
                 "zcode:outside:0"
             ]
         );
+    }
+    #[test]
+    fn overlapping_mirrors_can_reassign_an_ambiguous_row_in_either_order() {
+        let make = |id: &str, end: i64| {
+            let row = serde_json::json!({"type":"model_io","requestId":id,"sessionId":"s",
+                "model":{"modelId":"m"},"startedAt":end-500,"completedAt":end,
+                "response":{"usage":{"inputTokens":100,"outputTokens":20}}});
+            rollout_message(&row, Path::new("fixture.jsonl")).unwrap()
+        };
+        for reverse in [false, true] {
+            let mut db = vec![make("db1", 10000), make("db2", 11200)];
+            let mut mirrors = vec![make("a-ambiguous", 10500), make("b-single", 9900)];
+            if reverse {
+                mirrors.reverse();
+            }
+            merge_rollouts(&mut db, mirrors);
+            assert_eq!(db.len(), 2);
+            assert_eq!(db.iter().map(|m| m.tokens.total()).sum::<i64>(), 240);
+        }
     }
     #[test]
     fn sqlite_is_authoritative_and_cache_retains_turns() {

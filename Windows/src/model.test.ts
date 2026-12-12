@@ -93,6 +93,7 @@ describe("provider isolation and counting", () => {
     expect(todayCost(totals, [session], "2026-09-05")).toBe("—");
     session.requests[0].costSource = "providerReported";
     expect(todayCost(totals, [session], "2026-09-05")).toBe("~$0.00");
+    expect(todayCost({ ...totals, costUsd: .00017 }, [session], "2026-09-05")).toBe("<$0.01");
   });
 });
 
