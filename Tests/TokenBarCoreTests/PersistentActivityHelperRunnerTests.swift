@@ -133,8 +133,10 @@ private struct HelperFixture {
         self.directory = FileManager.default.temporaryDirectory.appendingPathComponent("TokenBar-helper-\(UUID().uuidString)", isDirectory: true)
         self.helper = self.directory.appendingPathComponent("helper.py")
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        // The fixture runs with a clean environment, so its interpreter must be an absolute path.
+        let python = ProcessInfo.processInfo.environment["TOKENBAR_TEST_PYTHON"] ?? "/usr/bin/python3"
         try #"""
-        #!/usr/bin/python3
+        #!\#(python)
         import json, os, pathlib, sys, time
 
         def respond(arguments, counter):

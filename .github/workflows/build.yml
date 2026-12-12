@@ -11,10 +11,38 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  cloud:
+    name: Linux cloud workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.build/rust
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Prepare Codex Cloud dependencies
+        run: ./Scripts/setup_codex_cloud.sh
+
+      - name: Check the prepared workspace without fetching dependencies
+        run: |
+          cargo test --frozen --manifest-path Helper/Cargo.toml
+          cargo test --frozen --manifest-path Sync/Cargo.toml
+          npm --prefix Windows test
+          npm --prefix Windows run build
+
   macos:
     name: macOS arm64
     runs-on: macos-26
@@ -35,13 +63,11 @@ jobs:
           xcodebuild -version
           swift --version
           cargo --version
-          # The helper fixtures launch Xcode's Python with a clean environment.
-          # Keep first-run toolchain initialization outside their timeout checks.
-          time env -i /usr/bin/python3 -c 'import json, os, pathlib, sys, time; print(sys.version)'
+          python --version
 
       - name: Test Swift packages and portal fixtures
         run: |
-          swift test
+          TOKENBAR_TEST_PYTHON="$(command -v python3)" swift test
           if [[ -f Tests/PortalFixtures/workbuddy-ledger.cjs ]]; then
             node Tests/PortalFixtures/workbuddy-ledger.cjs
           fi
