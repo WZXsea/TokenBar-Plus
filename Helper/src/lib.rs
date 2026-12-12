@@ -13,6 +13,7 @@ use crate::usage::{
 pub mod antigravity;
 pub mod codex;
 pub mod claude;
+pub mod credits;
 pub mod custom_pricing;
 pub mod grok;
 pub mod memory;
