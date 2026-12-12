@@ -37,17 +37,21 @@ pub(crate) struct Fingerprint(String);
 impl Fingerprint {
     pub(crate) fn read(path: &Path) -> Option<Self> {
         let metadata = path.metadata().ok()?;
-        let modified_at = metadata.modified().ok()?;
-        let modified = modified_at.duration_since(UNIX_EPOCH).ok()?.as_nanos();
         // Windows can give two equal-length rewrites the same timestamps.
         // Only read content during the timestamp collision window, so older
         // transcripts still take the metadata-only fast path.
         #[cfg(windows)]
-        if modified_at.elapsed().unwrap_or_default() < Duration::from_secs(2) {
+        if metadata.modified().ok()?.elapsed().unwrap_or_default() < Duration::from_secs(2) {
             use std::hash::{DefaultHasher, Hasher};
             use std::io::Read;
 
             let mut file = std::fs::File::open(path).ok()?;
+            let modified = metadata
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
             let mut hash = DefaultHasher::new();
             let mut buffer = [0; 16 * 1024];
             loop {
@@ -59,11 +63,25 @@ impl Fingerprint {
             }
             return Some(Self(format!("recent:{modified}:{}", hash.finish())));
         }
+        Self::from_metadata(&metadata)
+    }
+
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Option<Self> {
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
         Some(Self(format!(
             "{}:{modified}:{}",
             metadata.len(),
-            file_identity(&metadata)
+            file_identity(metadata)
         )))
+    }
+
+    pub(crate) fn sqlite(parts: impl std::fmt::Debug) -> Self {
+        Self(format!("sqlite:{parts:?}"))
     }
 }
 
@@ -201,7 +219,11 @@ impl ParseCache {
         let home = home
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-        Some(Self { home })
+        Some(Self::for_home(home))
+    }
+
+    pub(crate) fn for_home(home: PathBuf) -> Self {
+        Self { home }
     }
 
     fn key(&self, kind: &str, path: &Path) -> CacheKey {

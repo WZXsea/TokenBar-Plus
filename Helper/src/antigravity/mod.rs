@@ -6,6 +6,7 @@
 //! publish, so every field number lives in this adapter and the rest of
 //! TokenBar only sees disjoint token buckets.
 
+mod fingerprint;
 mod proto;
 
 use std::collections::{HashMap, HashSet};
@@ -14,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{types::ValueRef, Connection, OpenFlags, Row};
 
+use crate::parse_cache::{CachedMessage, FileRead, ParseCache};
 use crate::pricing::{AnthropicPricing, GooglePricing};
 use crate::usage::{
     content_preview_from_str, normalize_workspace_key, workspace_label_from_key, CostSource,
@@ -48,6 +50,7 @@ const USAGE_OUTPUT_TEXT: u32 = 10;
 const PAYLOAD_USER_MESSAGE: u32 = 19;
 const PAYLOAD_MODEL_RESPONSE: u32 = 20;
 const PAYLOAD_CONVERSATION_START: u32 = 30;
+const ACCOUNTING_CACHE_KIND: &str = "antigravity";
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalParseOptions {
@@ -65,7 +68,7 @@ struct ConversationMetadata {
 }
 
 #[derive(Debug, Clone, Default)]
-struct StepRecord {
+struct StepRecord<'a> {
     index: i64,
     step_type: i64,
     started_at_ms: Option<i64>,
@@ -74,8 +77,8 @@ struct StepRecord {
     model_key: Option<u64>,
     usage: Option<TokenBreakdown>,
     is_model_response: bool,
-    prompt: Option<String>,
-    output: Option<String>,
+    prompt: Option<&'a str>,
+    output: Option<&'a str>,
 }
 
 pub fn parse_local_antigravity_messages(
@@ -83,17 +86,21 @@ pub fn parse_local_antigravity_messages(
     anthropic_pricing: &AnthropicPricing,
     google_pricing: &GooglePricing,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let paths = discover_conversation_files(&options)?;
+    let root = antigravity_home(&options).ok_or("could not resolve the home directory")?;
+    let paths = discover_conversation_files(&root, options.since.as_deref());
+    let cache = ParseCache::for_home(root);
     let parsed = paths
         .par_iter()
-        .map(|path| parse_conversation_file(path))
+        .map(|path| cached_conversation_file(&cache, path).unwrap_or_default())
         .collect::<Vec<_>>();
 
     let mut messages = Vec::new();
     let mut dedup_keys = HashSet::new();
     for (path, file_messages) in paths.iter().zip(parsed) {
         let path_text = path.to_string_lossy().into_owned();
-        for mut message in file_messages {
+        for message in file_messages {
+            let mut message = UnifiedMessage::from(message);
+            message.refresh_derived_fields();
             message.session_path = Some(path_text.clone());
             if message
                 .dedup_key
@@ -166,34 +173,35 @@ pub fn extract_request_detail(
         return Err("request start must not be after request end".to_string());
     }
     let connection = open_readonly(session_path)?;
-    let steps = read_steps(&connection)?;
-
     let mut prompt: Option<String> = None;
-    let mut output: Vec<String> = Vec::new();
-    for step in &steps {
+    let mut output = String::new();
+    read_steps(&connection, |step| {
         let timestamp = step.finished_at_ms.or(step.started_at_ms);
-        if let Some(text) = step.prompt.as_deref() {
+        if let Some(text) = step.prompt {
             // A turn spans several steps, so keep the newest prompt that opened
             // at or before the request window.
             if timestamp.is_none_or(|value| value <= end_ms) && output.is_empty() {
                 prompt = Some(text.to_string());
             }
-            continue;
+            return;
         }
         let Some(timestamp) = timestamp else {
-            continue;
+            return;
         };
         if !step.is_model_response || timestamp < start_ms || timestamp > end_ms {
-            continue;
+            return;
         }
-        if let Some(text) = step.output.as_deref() {
-            output.push(text.to_string());
+        if let Some(text) = step.output {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str(text);
         }
-    }
+    })?;
 
     Ok(RequestDetail {
         prompt,
-        output: (!output.is_empty()).then(|| output.join("\n\n")),
+        output: (!output.is_empty()).then_some(output),
     })
 }
 
@@ -215,27 +223,19 @@ fn antigravity_home(options: &LocalParseOptions) -> Option<PathBuf> {
         .map(|home| home.join(".gemini").join("antigravity"))
 }
 
-fn discover_conversation_files(
-    options: &LocalParseOptions,
-) -> Result<Vec<PathBuf>, String> {
-    let root = antigravity_home(options).ok_or("could not resolve the home directory")?;
+fn discover_conversation_files(root: &Path, since: Option<&str>) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(root.join("conversations")) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let mut files = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file()
-                && path.extension().and_then(|value| value.to_str()) == Some("db")
+            path.is_file() && path.extension().and_then(|value| value.to_str()) == Some("db")
         })
         .collect::<Vec<_>>();
 
-    if let Some(since) = options
-        .since
-        .as_deref()
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    {
+    if let Some(since) = since.and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()) {
         files.retain(|path| {
             newest_modified_date(path)
                 .map(|date| date >= since)
@@ -244,7 +244,7 @@ fn discover_conversation_files(
     }
     files.sort();
     files.dedup();
-    Ok(files)
+    files
 }
 
 /// Antigravity writes through WAL, so a stale `.db` mtime can hide fresh turns.
@@ -290,47 +290,69 @@ fn open_readonly(path: &Path) -> Result<Connection, String> {
     })
 }
 
-fn parse_conversation_file(path: &Path) -> Vec<UnifiedMessage> {
-    let Ok(connection) = open_readonly(path) else {
-        return Vec::new();
-    };
-    let metadata = read_conversation_metadata(&connection, path);
-    let Ok(steps) = read_steps(&connection) else {
-        return Vec::new();
-    };
-    let models = read_model_names(&connection);
-    build_messages(&metadata, &steps, &models)
+fn cached_conversation_file(cache: &ParseCache, path: &Path) -> Result<Vec<CachedMessage>, String> {
+    let before = fingerprint::read(path);
+    if let Some(stamp) = before.as_ref() {
+        if let Some(messages) = cache.load(ACCOUNTING_CACHE_KIND, path, stamp) {
+            if fingerprint::read(path).as_ref() == Some(stamp) {
+                return Ok(messages);
+            }
+        }
+    }
+    let read = parse_conversation_file(path)?;
+    if let Some(stamp) =
+        before.filter(|stamp| read.complete && fingerprint::read(path).as_ref() == Some(stamp))
+    {
+        cache.store(ACCOUNTING_CACHE_KIND, path, &stamp, &read.value);
+    }
+    Ok(read.value)
+}
+
+fn parse_conversation_file(path: &Path) -> Result<FileRead<Vec<CachedMessage>>, String> {
+    let mut connection = open_readonly(path)?;
+    // Read the three tables as one committed snapshot, even during a WAL write.
+    let snapshot = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    let metadata = read_conversation_metadata(&snapshot, path);
+    let models = read_model_names(&snapshot);
+    let messages = build_messages(&snapshot, &metadata.value, &models.value)?;
+    snapshot.commit().map_err(|error| error.to_string())?;
+    Ok(FileRead {
+        value: messages.value,
+        complete: metadata.complete && messages.complete && models.complete,
+    })
 }
 
 fn read_conversation_metadata(
     connection: &Connection,
     path: &Path,
-) -> ConversationMetadata {
+) -> FileRead<ConversationMetadata> {
     let conversation_id = path
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("unknown")
         .to_string();
-    let blob = connection
-        .prepare("SELECT data FROM trajectory_metadata_blob")
-        .ok()
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .ok()?
-                .filter_map(Result::ok)
-                .next()
-        })
-        .unwrap_or_default();
-    let workspace_key = proto::string(&blob, &[7])
-        .or_else(|| proto::string(&blob, &[1, 1]))
-        .and_then(strip_file_scheme)
-        .and_then(|value| normalize_workspace_key(&value));
+    let mut workspace_key = None;
+    let complete = visit_optional_blobs(
+        connection,
+        "SELECT data FROM trajectory_metadata_blob",
+        |blob| {
+            workspace_key = proto::string(blob, &[7])
+                .or_else(|| proto::string(blob, &[1, 1]))
+                .and_then(strip_file_scheme)
+                .and_then(|value| normalize_workspace_key(&value));
+            false
+        },
+    );
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
-    ConversationMetadata {
-        conversation_id,
-        workspace_key,
-        workspace_label,
+    FileRead {
+        value: ConversationMetadata {
+            conversation_id,
+            workspace_key,
+            workspace_label,
+        },
+        complete,
     }
 }
 
@@ -340,48 +362,66 @@ fn strip_file_scheme(raw: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-fn read_steps(connection: &Connection) -> Result<Vec<StepRecord>, String> {
+fn read_steps(
+    connection: &Connection,
+    mut visit: impl FnMut(StepRecord<'_>),
+) -> Result<bool, String> {
+    #[cfg(test)]
+    tests::STEP_SCANS.with(|count| count.set(count.get() + 1));
+
     let mut statement = connection
         .prepare("SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx")
         .map_err(|error| format!("could not read Antigravity steps: {error}"))?;
     let rows = statement
         .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<Vec<u8>>>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-            ))
+            let index = row.get(0)?;
+            let step_type = row.get(1)?;
+            let metadata = read_blob(row, 2)?;
+            let payload = read_blob(row, 3)?;
+            // These slices borrow the current SQLite row. Callers copy only
+            // the previews or request detail they need before advancing it.
+            visit(StepRecord {
+                index,
+                step_type,
+                started_at_ms: proto::timestamp_ms(metadata, &[META_STARTED_AT]),
+                first_token_at_ms: proto::timestamp_ms(metadata, &[META_FIRST_TOKEN_AT]),
+                finished_at_ms: proto::timestamp_ms(metadata, &[META_FINISHED_AT]),
+                model_key: proto::varint(metadata, &[META_MODEL_KEY])
+                    .or_else(|| proto::varint(metadata, &[META_USAGE, USAGE_MODEL_KEY])),
+                usage: read_usage(metadata),
+                is_model_response: step_type == STEP_TYPE_MODEL_RESPONSE,
+                prompt: read_prompt(step_type, payload),
+                output: read_output(step_type, payload),
+            });
+            Ok(())
         })
         .map_err(|error| format!("could not read Antigravity steps: {error}"))?;
 
-    let mut steps = Vec::new();
-    for row in rows.filter_map(Result::ok) {
-        let (index, step_type, metadata, payload) = row;
-        let metadata = metadata.unwrap_or_default();
-        let payload = payload.unwrap_or_default();
-        steps.push(StepRecord {
-            index,
-            step_type,
-            started_at_ms: proto::timestamp_ms(&metadata, &[META_STARTED_AT]),
-            first_token_at_ms: proto::timestamp_ms(&metadata, &[META_FIRST_TOKEN_AT]),
-            finished_at_ms: proto::timestamp_ms(&metadata, &[META_FINISHED_AT]),
-            model_key: proto::varint(&metadata, &[META_MODEL_KEY]).or_else(|| {
-                proto::varint(&metadata, &[META_USAGE, USAGE_MODEL_KEY])
-            }),
-            usage: read_usage(&metadata),
-            is_model_response: step_type == STEP_TYPE_MODEL_RESPONSE,
-            prompt: read_prompt(step_type, &payload),
-            output: read_output(step_type, &payload),
-        });
+    let mut complete = true;
+    for row in rows {
+        complete &= row.is_ok();
     }
-    Ok(steps)
+    Ok(complete)
+}
+
+fn read_blob<'row>(row: &'row Row<'_>, column: usize) -> rusqlite::Result<&'row [u8]> {
+    match row.get_ref(column)? {
+        ValueRef::Blob(bytes) => Ok(bytes),
+        ValueRef::Null => Ok(&[]),
+        value => Err(rusqlite::Error::InvalidColumnType(
+            column,
+            row.as_ref().column_name(column)?.to_string(),
+            value.data_type(),
+        )),
+    }
 }
 
 fn read_usage(metadata: &[u8]) -> Option<TokenBreakdown> {
     let usage = proto::message(metadata, &[META_USAGE])
         .or_else(|| proto::message(metadata, &[META_TITLE_USAGE, 2]))?;
-    let input = proto::integer(usage, &[USAGE_INPUT]).unwrap_or_default().max(0);
+    let input = proto::integer(usage, &[USAGE_INPUT])
+        .unwrap_or_default()
+        .max(0);
     let cache_read = proto::integer(usage, &[USAGE_CACHE_READ])
         .unwrap_or_default()
         .max(0);
@@ -407,87 +447,109 @@ fn read_usage(metadata: &[u8]) -> Option<TokenBreakdown> {
     (tokens.total() > 0).then_some(tokens)
 }
 
-fn read_prompt(step_type: i64, payload: &[u8]) -> Option<String> {
-    let text = match step_type {
+fn read_prompt(step_type: i64, payload: &[u8]) -> Option<&str> {
+    match step_type {
         STEP_TYPE_USER_MESSAGE => proto::string(payload, &[PAYLOAD_USER_MESSAGE, 2])
             .or_else(|| proto::string(payload, &[PAYLOAD_USER_MESSAGE, 3, 1])),
-        STEP_TYPE_CONVERSATION_START => {
-            proto::string(payload, &[PAYLOAD_CONVERSATION_START, 19])
-        }
+        STEP_TYPE_CONVERSATION_START => proto::string(payload, &[PAYLOAD_CONVERSATION_START, 19]),
         _ => None,
-    }?;
-    Some(text.to_string())
+    }
 }
 
-fn read_output(step_type: i64, payload: &[u8]) -> Option<String> {
+fn read_output(step_type: i64, payload: &[u8]) -> Option<&str> {
     if step_type != STEP_TYPE_MODEL_RESPONSE {
         return None;
     }
     let response = proto::message(payload, &[PAYLOAD_MODEL_RESPONSE])?;
-    let text = proto::string(response, &[8]).or_else(|| proto::string(response, &[3]))?;
-    Some(text.to_string())
+    proto::string(response, &[8]).or_else(|| proto::string(response, &[3]))
 }
 
 /// Maps Antigravity's numeric model key to the model name recorded alongside
 /// each generation.
-fn read_model_names(connection: &Connection) -> HashMap<u64, String> {
+fn read_model_names(connection: &Connection) -> FileRead<HashMap<u64, String>> {
     let mut names = HashMap::new();
-    let Ok(mut statement) = connection.prepare("SELECT data FROM gen_metadata") else {
-        return names;
+    let complete = visit_optional_blobs(connection, "SELECT data FROM gen_metadata", |blob| {
+        if let Some(generation) = proto::message(blob, &[1]) {
+            let key = proto::varint(generation, &[4, USAGE_MODEL_KEY])
+                .or_else(|| proto::varint(generation, &[3]));
+            if let (Some(key), Some(model)) = (key, proto::string(generation, &[19])) {
+                names.entry(key).or_insert_with(|| model.to_string());
+            }
+        }
+        true
+    });
+    FileRead {
+        value: names,
+        complete,
+    }
+}
+
+fn visit_optional_blobs(
+    connection: &Connection,
+    sql: &str,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let mut statement = match connection.prepare(sql) {
+        Ok(statement) => statement,
+        // Some conversations lack these optional tables entirely.
+        Err(rusqlite::Error::SqliteFailure(error, Some(message)))
+            if error.extended_code == rusqlite::ffi::SQLITE_ERROR
+                && message.starts_with("no such table: ") =>
+        {
+            return true
+        }
+        Err(_) => return false,
     };
     let Ok(rows) = statement.query_map([], |row| row.get::<_, Vec<u8>>(0)) else {
-        return names;
+        return false;
     };
-    for blob in rows.filter_map(Result::ok) {
-        let Some(generation) = proto::message(&blob, &[1]) else {
-            continue;
-        };
-        let Some(model) = proto::string(generation, &[19]) else {
-            continue;
-        };
-        let key = proto::varint(generation, &[4, USAGE_MODEL_KEY])
-            .or_else(|| proto::varint(generation, &[3]));
-        if let Some(key) = key {
-            names.entry(key).or_insert_with(|| model.to_string());
+    let mut complete = true;
+    for row in rows {
+        match row {
+            Ok(blob) if !visit(&blob) => break,
+            Ok(_) => (),
+            Err(_) => complete = false,
         }
     }
-    names
+    complete
 }
 
 fn build_messages(
+    connection: &Connection,
     metadata: &ConversationMetadata,
-    steps: &[StepRecord],
     models: &HashMap<u64, String>,
-) -> Vec<UnifiedMessage> {
+) -> Result<FileRead<Vec<CachedMessage>>, String> {
     let mut messages = Vec::new();
-    let mut pending_prompt: Option<String> = None;
+    let mut pending_preview = None;
+    let mut has_prompt = false;
     let mut turn_started_at_ms: Option<i64> = None;
     let mut awaiting_turn_start = false;
 
-    for step in steps {
-        if let Some(prompt) = step.prompt.as_deref() {
+    let complete = read_steps(connection, |step| {
+        if let Some(prompt) = step.prompt {
             // A conversation opens with the same text on both the user step and
-            // the title step; keep the first one so the turn is not restarted.
-            if step.step_type == STEP_TYPE_USER_MESSAGE || pending_prompt.is_none() {
-                pending_prompt = Some(prompt.to_string());
+            // the title step. Even a prompt with no preview starts the turn.
+            if step.step_type == STEP_TYPE_USER_MESSAGE || !has_prompt {
+                pending_preview = content_preview_from_str(prompt);
+                has_prompt = true;
                 turn_started_at_ms = step.started_at_ms;
                 awaiting_turn_start = true;
             }
         }
-        let Some(tokens) = step.usage.clone() else {
-            continue;
-        };
         let Some(timestamp) = step.finished_at_ms.or(step.started_at_ms) else {
-            continue;
+            return;
         };
-        let model_id = resolve_model_id(step, models);
+        let Some(tokens) = &step.usage else {
+            return;
+        };
+        let model_id = resolve_model_id(&step, models);
         let mut message = UnifiedMessage::new_with_agent(
             "antigravity",
             model_id.clone(),
             provider_for_model(&model_id),
             metadata.conversation_id.clone(),
             timestamp,
-            tokens,
+            tokens.clone(),
             0.0,
             None,
         );
@@ -508,32 +570,27 @@ fn build_messages(
             "antigravity:{}:{}",
             metadata.conversation_id, step.index
         ));
-        message.set_output_preview(
-            step.output
-                .as_deref()
-                .and_then(content_preview_from_str),
-        );
+        message.set_output_preview(step.output.and_then(content_preview_from_str));
         if awaiting_turn_start && step.is_model_response {
             message.is_turn_start = true;
             message.duration_ms = turn_started_at_ms
                 .map(|started| timestamp - started)
                 .filter(|duration| *duration > 0);
-            message.set_content_preview(
-                pending_prompt
-                    .as_deref()
-                    .and_then(content_preview_from_str),
-            );
+            message.set_content_preview(pending_preview.take());
             awaiting_turn_start = false;
         }
-        messages.push(message);
-    }
-    messages
+        messages.push(CachedMessage::from(message));
+    })?;
+    Ok(FileRead {
+        value: messages,
+        complete,
+    })
 }
 
 /// Antigravity records no model key on its own title and summary requests. A
 /// conversation is pinned to one model in practice, so fall back to that model
 /// and only report `unknown` when the conversation used several.
-fn resolve_model_id(step: &StepRecord, models: &HashMap<u64, String>) -> String {
+fn resolve_model_id(step: &StepRecord<'_>, models: &HashMap<u64, String>) -> String {
     if let Some(model) = step.model_key.and_then(|key| models.get(&key)) {
         return model.clone();
     }
@@ -553,3 +610,6 @@ fn provider_for_model(model_id: &str) -> &'static str {
         "google"
     }
 }
+
+#[cfg(test)]
+mod tests;
