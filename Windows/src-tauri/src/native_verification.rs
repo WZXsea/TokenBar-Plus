@@ -50,7 +50,11 @@ pub fn start(app: AppHandle) {
 fn dispatch(app: &AppHandle, request: Request) -> Result<Value, String> {
     if !matches!(
         request.method.as_str(),
-        "Runtime.evaluate" | "Page.captureScreenshot" | "Emulation.setEmulatedMedia"
+        "Runtime.evaluate"
+            | "Page.captureScreenshot"
+            | "Emulation.setEmulatedMedia"
+            | "Emulation.setDeviceMetricsOverride"
+            | "Emulation.clearDeviceMetricsOverride"
     ) {
         return Err("Unsupported test method".into());
     }
