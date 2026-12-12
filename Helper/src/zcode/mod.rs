@@ -4,7 +4,8 @@
 use crate::usage::{
     normalize_workspace_key, workspace_label_from_key, TokenBreakdown, UnifiedMessage,
 };
-use crate::{RequestDetail, SessionTitleMap};
+use crate::{RequestDetail, SessionTitleMap, StatisticsTimeZone};
+use chrono::NaiveDate;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,12 +157,42 @@ fn tokens(input: i64, output: i64, read: i64, write: i64, reason: i64) -> TokenB
         reasoning: reason,
     }
 }
-fn db_messages(path: &Path) -> Result<(Vec<UnifiedMessage>, HashMap<String, Session>), String> {
+// Keep a boundary day for mirrors that straddle midnight and for the first
+// request of a turn. The exact requested dates are applied after reconciliation.
+fn scan_window(options: &LocalParseOptions) -> std::ops::Range<i64> {
+    let parse = |s: &String| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let start = options
+        .since
+        .as_ref()
+        .and_then(parse)
+        .and_then(|d| d.pred_opt())
+        .and_then(|d| StatisticsTimeZone::Local.day_start_ms(d));
+    let end = options
+        .until
+        .as_ref()
+        .and_then(parse)
+        .and_then(|d| d.succ_opt()?.succ_opt())
+        .and_then(|d| StatisticsTimeZone::Local.day_start_ms(d));
+    start.unwrap_or(i64::MIN)..end.unwrap_or(i64::MAX)
+}
+
+fn db_messages(
+    path: &Path,
+    window: &std::ops::Range<i64>,
+) -> Result<(Vec<UnifiedMessage>, HashMap<String, Session>), String> {
     let db = readonly(path)?;
     let metadata = sessions(&db)?;
-    let mut query=db.prepare("SELECT logical_request_id,attempt_index,session_id,turn_id,provider_id,model_id,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens,reasoning_tokens,agent,query_source,COALESCE(provider_total_tokens,computed_total_tokens) FROM model_usage ORDER BY started_at,id").map_err(|e|e.to_string())?;
+    let mut query = db.prepare(
+        "SELECT logical_request_id, attempt_index, session_id, turn_id, provider_id, model_id,
+                started_at, first_token_at, completed_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                reasoning_tokens, agent, query_source, COALESCE(provider_total_tokens, computed_total_tokens)
+         FROM model_usage
+         WHERE COALESCE(completed_at, started_at) >= ?1 AND COALESCE(completed_at, started_at) < ?2
+         ORDER BY started_at, id",
+    ).map_err(|e| e.to_string())?;
     let rows = query
-        .query_map([], |r| {
+        .query_map([window.start, window.end], |r| {
             let physical = r.get::<_, String>(2)?;
             let start = r.get::<_, i64>(6)?;
             let first = r.get::<_, Option<i64>>(7)?;
@@ -341,9 +372,78 @@ fn write_cache(path: &Path, cache: &Cache) {
         let _ = fs::remove_file(temp);
     }
 }
+/// Reserve exact request IDs first. A database row can then absorb at most
+/// one rollout with a different ID, and only within the original 1 s tolerance.
+fn merge_rollouts(rows: &mut Vec<UnifiedMessage>, mut rollouts: Vec<UnifiedMessage>) {
+    if rows.is_empty() || rollouts.is_empty() {
+        rows.append(&mut rollouts);
+        return;
+    }
+    let exact: HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row.dedup_key.as_deref()?, i)))
+        .collect();
+    let mut matched = vec![false; rows.len()];
+    rollouts.retain(|row| {
+        if let Some(&i) = row.dedup_key.as_deref().and_then(|key| exact.get(key)) {
+            matched[i] = true;
+            return false;
+        }
+        true
+    });
+    if rollouts.is_empty() {
+        return;
+    }
+    let times = |m: &UnifiedMessage| {
+        [
+            m.timestamp,
+            m.timestamp.saturating_sub(m.duration_ms.unwrap_or(0)),
+        ]
+    };
+    let mut buckets = HashMap::<(usize, i64), Vec<usize>>::new();
+    for (i, row) in rows.iter().enumerate().filter(|(i, _)| !matched[*i]) {
+        for (kind, time) in times(row).into_iter().enumerate() {
+            buckets
+                .entry((kind, time.div_euclid(1000)))
+                .or_default()
+                .push(i);
+        }
+    }
+    for message in rollouts {
+        let mut best = None;
+        for (kind, time) in times(&message).into_iter().enumerate() {
+            let second = time.div_euclid(1000);
+            for &i in (second - 1..=second + 1)
+                .filter_map(|s| buckets.get(&(kind, s)))
+                .flatten()
+            {
+                let row = &rows[i];
+                if !matched[i]
+                    && times(row)[kind].abs_diff(time) <= 1000
+                    && row.physical_session_id == message.physical_session_id
+                    && row.model_id == message.model_id
+                    && row.tokens == message.tokens
+                {
+                    let score = (row.timestamp.abs_diff(message.timestamp), i);
+                    if best.is_none_or(|old| score < old) {
+                        best = Some(score);
+                    }
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            matched[i] = true;
+        } else {
+            rows.push(message);
+        }
+    }
+}
+
 pub fn parse_local_zcode_messages(
     options: LocalParseOptions,
 ) -> Result<Vec<UnifiedMessage>, String> {
+    let window = scan_window(&options);
     let cache_path = cache_path(&options);
     let mut cache = cache_path
         .as_ref()
@@ -360,12 +460,13 @@ pub fn parse_local_zcode_messages(
     let mut changed = false;
     let mut files = HashSet::new();
     let mut historical = Vec::new();
+    let mut rollout_ids = HashSet::new();
     for root in roots(&options) {
         let db_path = root.join("db/db.sqlite");
         if db_path.is_file() {
             // Older ZCode schemas and brief SQLite locks can still use durable
             // rollouts. An optional provider must keep other platforms usable.
-            if let Ok((rows, metadata)) = db_messages(&db_path) {
+            if let Ok((rows, metadata)) = db_messages(&db_path, &window) {
                 all_metadata.extend(metadata);
                 for row in rows {
                     if seen.insert(row.dedup_key.clone()) {
@@ -414,45 +515,25 @@ pub fn parse_local_zcode_messages(
                 }
                 if let Some(cached) = cache.files.get(&key) {
                     for cached_message in &cached.messages {
+                        if !window.contains(&cached_message.message.timestamp)
+                            || !rollout_ids.insert(cached_message.message.dedup_key.clone())
+                        {
+                            continue;
+                        }
                         let mut message = cached_message.message.clone();
+                        message.date = StatisticsTimeZone::Local
+                            .date_at_ms(message.timestamp)
+                            .map(|date| date.to_string())
+                            .unwrap_or_default();
                         message.source_turn_id = cached_message.turn_id.clone();
                         message.model_duration_ms = message.duration_ms;
-                        if seen.insert(message.dedup_key.clone()) {
-                            historical.push(message)
-                        }
+                        historical.push(message);
                     }
                 }
             }
         }
     }
-    let mut unmatched = (0..messages.len()).collect::<HashSet<_>>();
-    for message in historical {
-        let matching = unmatched
-            .iter()
-            .copied()
-            .filter(|i| {
-                let db = &messages[*i];
-                db.physical_session_id == message.physical_session_id
-                    && db.model_id == message.model_id
-                    && db.tokens == message.tokens
-                    && (db.timestamp.abs_diff(message.timestamp) <= 1000
-                        || db
-                            .timestamp
-                            .saturating_sub(db.duration_ms.unwrap_or(0))
-                            .abs_diff(
-                                message
-                                    .timestamp
-                                    .saturating_sub(message.duration_ms.unwrap_or(0)),
-                            )
-                            <= 1000)
-            })
-            .min_by_key(|i| messages[*i].timestamp.abs_diff(message.timestamp));
-        if let Some(index) = matching {
-            unmatched.remove(&index);
-        } else {
-            messages.push(message);
-        }
-    }
+    merge_rollouts(&mut messages, historical);
     let old_count = cache.files.len();
     cache.files.retain(|path, _| files.contains(path));
     changed |= old_count != cache.files.len();
@@ -640,6 +721,42 @@ mod tests {
         assert_eq!(root_session("child", &s), "root");
         s.get_mut("root").unwrap().parent = Some("child".into());
         assert!(!root_session("child", &s).is_empty());
+    }
+    #[test]
+    fn reserves_exact_mirrors_and_matches_each_other_request_only_once() {
+        let make = |id: &str, end: i64, duration: i64| {
+            let row = serde_json::json!({"type":"model_io","requestId":id,"sessionId":"s",
+                "model":{"modelId":"m"},"startedAt":end-duration,"completedAt":end,
+                "response":{"usage":{"inputTokens":100,"outputTokens":20}}});
+            rollout_message(&row, Path::new("fixture.jsonl")).unwrap()
+        };
+        let mut db = vec![
+            make("exact", 1000, 500),
+            make("second", 8000, 500),
+            make("third", 15000, 500),
+        ];
+        let mirrors = vec![
+            make("concurrent", 1100, 500),
+            make("exact", 1000, 500),
+            make("edge", 9000, 500),
+            make("extra", 8001, 500),
+            make("same-start", 20000, 5500),
+            make("outside", 16001, 500),
+        ];
+        merge_rollouts(&mut db, mirrors);
+        assert_eq!(
+            db.iter()
+                .filter_map(|m| m.dedup_key.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "zcode:exact:0",
+                "zcode:second:0",
+                "zcode:third:0",
+                "zcode:concurrent:0",
+                "zcode:extra:0",
+                "zcode:outside:0"
+            ]
+        );
     }
     #[test]
     fn sqlite_is_authoritative_and_cache_retains_turns() {

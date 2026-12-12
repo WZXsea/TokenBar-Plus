@@ -20,7 +20,7 @@ $configPath = Join-Path $runDirectory 'tauri.native.json'
 $configuration = @{
     identifier = $identifier
     productName = 'TokenBar Native Verification'
-    build = @{ beforeBuildCommand = $null }
+    build = @{ beforeBuildCommand = $null; devUrl = $null }
 }
 $configuration | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
 $manifest = Join-Path $project 'src-tauri/Cargo.toml'

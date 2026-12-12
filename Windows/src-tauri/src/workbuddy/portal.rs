@@ -31,6 +31,7 @@ const LEDGER_SCRIPT: &str =
 const REQUIRED: &str = "请重新连接 WorkBuddy 官网。";
 const UNAVAILABLE: &str = "暂时无法读取 WorkBuddy 官网，请稍后重试。";
 const INVALID: &str = "官网积分格式已变化，已保留上次有效读数。";
+const PROFILE_ERROR: &str = "WebView2 未使用独立账户目录，已停止连接。请检查用户数据目录设置。";
 
 fn https(url: &Url) -> bool {
     url.scheme() == "https"
@@ -72,6 +73,54 @@ fn is_details(url: &Url) -> bool {
 
 fn profile(dir: &Path, scope: Uuid) -> PathBuf {
     dir.join("WorkBuddy").join(scope.to_string())
+}
+
+// WebView2's environment or enterprise policy may override the requested user
+// data folder. Confirm the actual folder before loading any remote document.
+// Both callers run on a blocking thread, never on the window event loop.
+#[cfg(windows)]
+fn effective_profile(window: &WebviewWindow) -> Option<PathBuf> {
+    use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7};
+    use windows::core::{Interface, PWSTR};
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    window
+        .with_webview(move |webview| {
+            let path = webview
+                .environment()
+                .cast::<ICoreWebView2Environment7>()
+                .ok()
+                .and_then(|environment| {
+                    let mut folder = PWSTR::null();
+                    // The COM getter allocates a string for the caller. take_pwstr frees it.
+                    unsafe { environment.UserDataFolder(&mut folder) }.ok()?;
+                    (!folder.is_null()).then(|| PathBuf::from(take_pwstr(folder)))
+                });
+            let _ = send.send(path);
+        })
+        .ok()?;
+    receive.recv_timeout(Duration::from_secs(4)).ok().flatten()
+}
+
+fn navigate_in_profile(window: &WebviewWindow, expected: &Path) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    let verified = effective_profile(window)
+        .and_then(|folder| folder.canonicalize().ok())
+        .zip(expected.canonicalize().ok())
+        .is_some_and(|(actual, expected)| actual == expected);
+    #[cfg(not(windows))]
+    let verified = {
+        let _ = expected;
+        false
+    };
+    if !verified {
+        let _ = window.destroy();
+        return Err(PROFILE_ERROR);
+    }
+    if window.navigate(PORTAL.parse().unwrap()).is_err() {
+        let _ = window.destroy();
+        return Err(UNAVAILABLE);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -150,9 +199,8 @@ fn close_windows(app: &AppHandle, scope: Uuid, include_reader: bool) {
     let login = format!("workbuddy-login-{scope}");
     for (name, window) in app.webview_windows() {
         if name.starts_with(&popup) || (include_reader && (name == reader || name == login)) {
-            if include_reader {
-                let _ = window.clear_all_browsing_data();
-            }
+            // Retire only our own directory. Never clear browsing data through
+            // a window if a system override could point it at another profile.
             let _ = window.destroy();
         }
     }
@@ -161,15 +209,41 @@ fn close_windows(app: &AppHandle, scope: Uuid, include_reader: bool) {
 fn retire(app: &AppHandle, dir: &Path, scope: Uuid) {
     close_windows(app, scope, true);
     let folder = profile(dir, scope);
+    if !folder.is_dir() {
+        return;
+    }
+    // Only profiles explicitly retired by this app can be retried on startup.
+    let _ = fs::write(folder.with_extension("retired"), []);
+    erase_profile(folder);
+}
+
+fn pending_profiles(dir: &Path, current: Option<Uuid>) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir.join("WorkBuddy")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let scope = Uuid::parse_str(name.to_str()?.strip_suffix(".retired")?).ok()?;
+            (Some(scope) != current && entry.file_type().ok()?.is_file())
+                .then(|| profile(dir, scope))
+        })
+        .collect()
+}
+
+fn erase_profile(folder: PathBuf) {
     tauri::async_runtime::spawn(async move {
         // WebView2 can keep the profile locked briefly after the last window closes.
         for delay in [0, 1, 2, 5, 10] {
             sleep(Duration::from_secs(delay)).await;
-            match tokio::fs::remove_dir_all(&folder).await {
-                Ok(()) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                Err(_) => {}
+            if let Err(e) = tokio::fs::remove_dir_all(&folder).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    continue;
+                }
             }
+            let _ = tokio::fs::remove_file(folder.with_extension("retired")).await;
+            return;
         }
         crate::diagnostics::record("workbuddy-profile-cleanup-pending", serde_json::json!({}));
     });
@@ -214,17 +288,18 @@ fn login_window(app: &AppHandle, dir: &Path, scope: Uuid) -> Result<WebviewWindo
     let profile_dir = profile(dir, scope);
     fs::create_dir_all(&profile_dir).map_err(|_| "无法创建独立的 WorkBuddy 登录目录。")?;
     let owner = app.clone();
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         app,
         format!("workbuddy-login-{scope}"),
-        WebviewUrl::External(PORTAL.parse().unwrap()),
+        WebviewUrl::External("about:blank".parse().unwrap()),
     )
+    .visible(false)
     .title("WorkBuddy 官网账户 · 完成登录后关闭窗口以刷新积分")
     .inner_size(1050.0, 760.0)
     .center()
     .data_directory(profile_dir.clone())
     .disable_drag_drop_handler()
-    .on_navigation(allowed_login)
+    .on_navigation(|url| url.as_str() == "about:blank" || allowed_login(url))
     .on_new_window(move |url, features| {
         if !allowed_login(&url) {
             return NewWindowResponse::Deny;
@@ -248,7 +323,11 @@ fn login_window(app: &AppHandle, dir: &Path, scope: Uuid) -> Result<WebviewWindo
         }
     })
     .build()
-    .map_err(|_| "无法打开 WorkBuddy 登录窗口，请检查 WebView2。".into())
+    .map_err(|_| "无法打开 WorkBuddy 登录窗口，请检查 WebView2。")?;
+    navigate_in_profile(&window, &profile(dir, scope))?;
+    window.show().map_err(|_| "无法显示登录窗口。")?;
+    let _ = window.set_focus();
+    Ok(window)
 }
 
 #[tauri::command]
@@ -340,7 +419,7 @@ impl Page {
         let window = WebviewWindowBuilder::new(
             app,
             format!("workbuddy-reader-{scope}"),
-            WebviewUrl::External(PORTAL.parse().unwrap()),
+            WebviewUrl::External("about:blank".parse().unwrap()),
         )
         .visible(false)
         .focused(false)
@@ -352,7 +431,7 @@ impl Page {
         .initialization_script(LEDGER_SCRIPT)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_navigation(move |url| {
-            let allowed = is_portal(url) || is_details(url);
+            let allowed = url.as_str() == "about:blank" || is_portal(url) || is_details(url);
             if !allowed
                 && allowed_login(url)
                 && (url.host_str() != Some("www.workbuddy.cn") || url.path().starts_with("/login"))
@@ -363,6 +442,7 @@ impl Page {
         })
         .build()
         .map_err(|_| UNAVAILABLE)?;
+        navigate_in_profile(&window, &profile(dir, scope))?;
         Ok(Self(window))
     }
 
@@ -374,9 +454,17 @@ impl Page {
         if !is_portal(url) && !is_details(url) {
             return Ok(None);
         }
+        Self::evaluate(&self.0, url, expression).await
+    }
+
+    async fn evaluate<T: serde::de::DeserializeOwned>(
+        window: &WebviewWindow,
+        url: &Url,
+        expression: &str,
+    ) -> Result<Option<T>, &'static str> {
         let (tx, mut rx) = mpsc::channel(1);
         // Only return the observer's reduced fields. Do not export a request, response, cookie or DOM.
-        self.0.eval_with_callback(
+        window.eval_with_callback(
             format!("(() => {{ const data = {expression}; return data ? JSON.parse(data) : null; }})()"),
             move |encoded| { let _ = tx.try_send(encoded); }
         ).map_err(|_| UNAVAILABLE)?;
@@ -384,7 +472,7 @@ impl Page {
             .await
             .map_err(|_| UNAVAILABLE)?
             .ok_or(UNAVAILABLE)?;
-        if self.0.url().ok().as_ref() != Some(url) {
+        if window.url().ok().as_ref() != Some(url) {
             return Ok(None);
         }
         if encoded.len() > MAX_RESPONSE {
@@ -397,6 +485,84 @@ impl Page {
             .map(Some)
             .map_err(|_| INVALID)
     }
+}
+
+// Available only in a separately compiled, disposable UI-test executable.
+// Exercise the same JS observers, WebView2 return channel and Rust math without
+// connecting to a website or substituting the panel's IPC implementation.
+#[cfg(all(windows, feature = "ui-test"))]
+#[tauri::command]
+pub async fn test_portal_sample(app: AppHandle, phase: String) -> Result<(), String> {
+    if !app
+        .config()
+        .identifier
+        .starts_with("com.wuruoye.tokenbar.native.test.")
+    {
+        return Err("isolated test profile required".into());
+    }
+    #[derive(serde::Deserialize)]
+    struct Observed {
+        overview: Overview,
+        ledger: LedgerPage,
+    }
+    let s = state(&app);
+    let _gate = s.portal_action.lock().await;
+    let scope = Uuid::from_u128(1);
+    let at = now_ms();
+    let charged = match phase.as_str() {
+        "initial" => 150,
+        "balance" | "confirmed" => 250,
+        _ => return Err("unexpected phase".into()),
+    };
+    let window = app.get_webview_window("main").ok_or("missing panel")?;
+    if phase == "initial" {
+        let test_profile = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
+            .and_then(|p| fs::canonicalize(p).ok())
+            .ok_or("missing test user data directory")?;
+        let actual = effective_profile(&window).and_then(|p| p.canonicalize().ok());
+        if actual.as_ref() != Some(&test_profile) {
+            return Err("unexpected WebView2 test profile".into());
+        }
+    }
+    let url = window.url().map_err(|e| e.to_string())?;
+    let sample = include_str!("../../../tests/portal.sample.js").replace(
+        "/* observers */",
+        &format!("{BALANCE_SCRIPT}\n{LEDGER_SCRIPT}"),
+    );
+    let expression = format!("({sample})({at}, {charged})");
+    let mut observed = Page::evaluate::<Observed>(&window, &url, &expression)
+        .await?
+        .ok_or("missing WebView2 sample")?;
+    let summary = observed
+        .overview
+        .summary
+        .ok_or("missing synthetic summary")?;
+    let ledger = observed
+        .ledger
+        .observation(scope, at)
+        .ok_or("missing synthetic ledger")?;
+    if phase == "initial" {
+        let mut client = s.portal.lock().await;
+        if client.scope.is_some() {
+            return Err("test requires an empty profile".into());
+        }
+        client.scope = Some(scope);
+        client.reading = true; // keep all automatic network readers off for this test
+    }
+    let balance = (phase != "confirmed").then_some((summary, at));
+    let pages = if phase == "balance" {
+        vec![]
+    } else {
+        vec![ledger]
+    };
+    record(&app, &s, scope, balance, pages).await?;
+    {
+        let mut dashboard = s.dashboard.lock().await;
+        dashboard.workbuddy_loading = phase == "balance";
+        dashboard.workbuddy_status = "合成数据 · 原生界面测试".into();
+    }
+    publish(&app, &s).await;
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -601,6 +767,9 @@ pub async fn refresh_workbuddy(app: AppHandle) {
 pub fn schedule(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let s = state(&app);
+        for folder in pending_profiles(&s.dir, s.portal.lock().await.scope) {
+            erase_profile(folder);
+        }
         while !s.exiting.load(Ordering::Acquire) {
             // Update the calendar projection while offline and after a zone change.
             let mut projected = false;
@@ -637,6 +806,23 @@ pub fn schedule(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_retries_explicit_retirements_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = Uuid::new_v4();
+        let old = Uuid::new_v4();
+        let root = dir.path().join("WorkBuddy");
+        fs::create_dir_all(profile(dir.path(), Uuid::new_v4())).unwrap();
+        fs::write(root.join("other.retired"), []).unwrap();
+        for scope in [active, old] {
+            fs::write(profile(dir.path(), scope).with_extension("retired"), []).unwrap();
+        }
+        assert_eq!(
+            pending_profiles(dir.path(), Some(active)),
+            vec![profile(dir.path(), old)]
+        );
+    }
 
     #[cfg(windows)]
     #[test]

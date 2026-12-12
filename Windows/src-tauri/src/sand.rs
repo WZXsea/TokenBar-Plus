@@ -73,11 +73,21 @@ impl Request {
 pub struct Controller {
     shared: Arc<Shared>,
     started: OnceLock<Result<(), String>>,
+    #[cfg(all(windows, feature = "ui-test"))]
+    counters: Mutex<[u64; 5]>,
 }
 
 impl Controller {
+    #[cfg(all(windows, feature = "ui-test"))]
+    pub fn counters(&self) -> serde_json::Value {
+        let [still, tap, flow, step, close] = *self.counters.lock().unwrap();
+        serde_json::json!({"still":still, "tap":tap, "flow":flow, "step":step, "close":close})
+    }
+
     pub async fn frame(&self, request: Request) -> Result<Vec<u8>, String> {
         request.validate()?;
+        #[cfg(all(windows, feature = "ui-test"))]
+        let action = request.action;
         self.started
             .get_or_init(|| {
                 let shared = Arc::clone(&self.shared);
@@ -113,10 +123,15 @@ impl Controller {
             });
         }
         self.shared.ready.notify_one();
-        tokio::time::timeout(RESPONSE_TIMEOUT, received)
+        let result = tokio::time::timeout(RESPONSE_TIMEOUT, received)
             .await
             .map_err(|_| "沙漏帧请求超时。")?
-            .map_err(|_| "沙漏帧请求已取消。")?
+            .map_err(|_| "沙漏帧请求已取消。")?;
+        #[cfg(all(windows, feature = "ui-test"))]
+        if result.is_ok() {
+            self.counters.lock().unwrap()[action as usize] += 1;
+        }
+        result
     }
 
     pub fn clear(&self) {

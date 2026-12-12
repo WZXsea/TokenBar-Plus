@@ -4,10 +4,11 @@ import { copyFileSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fixtureRoots, seedDashboard, verifyDashboard, verifyRelaunch } from "./dashboard.native.mjs";
 import {
-  childEnvironment, connect, evidence, freePort, launch, readRuntimeLog, requireIsolatedRunner,
+  childEnvironment, connect, evidence, launch, readRuntimeLog, requireIsolatedRunner,
   root, runtimeLog, stopOwnedProcess, until, waitForExit,
 } from "./native-harness.mjs";
 import { verifyTaskbar } from "./taskbar.native.mjs";
+import { verifyWorkBuddy } from "./workbuddy.native.mjs";
 
 requireIsolatedRunner();
 const report = [];
@@ -37,28 +38,16 @@ async function activate(connection, env) {
 }
 
 async function sendDestruction(connection, action) {
-  try {
-    await connection.evaluate(
-      'void window.__TAURI_INTERNALS__.invoke("test_lifecycle_action", {action:' + JSON.stringify(action) + '}).catch(() => {})',
-      false);
-  } catch (error) {
-    if (!/^(Panel closed|Execution context was destroyed|Cannot find context with specified id)/.test(error.message)) throw error;
-  }
+  // Release the WebView2 completion handler before closing its controller.
+  await connection.evaluate(
+    'void setTimeout(() => window.__TAURI_INTERNALS__.invoke("test_lifecycle_action", {action:' +
+    JSON.stringify(action) + '}), 100)', false);
 }
 
-async function quit(connection, process, port) {
+async function quit(connection, process) {
   await sendDestruction(connection, "quit");
   const outcome = await waitForExit(process, 12_000, "Explicit Quit did not terminate the isolated application");
   assert.equal(outcome.code, 0, process.stderr);
-  connection.socket.close();
-  await until(async () => {
-    try {
-      await fetch("http://127.0.0.1:" + port + "/json/version", { signal: AbortSignal.timeout(700) });
-      return false;
-    } catch {
-      return true;
-    }
-  }, "The temporary WebView2 debugging endpoint remained reachable after Quit", 8000);
 }
 
 function checkNativeLogs(pid, cycles) {
@@ -76,10 +65,9 @@ function checkNativeLogs(pid, cycles) {
 
 try {
   const legacy = await seedDashboard();
-  const port = await freePort();
-  const env = configureRoots(childEnvironment(port));
-  const resident = start(env, ["--background"]);
-  connection = await connect(resident, port);
+  const env = configureRoots(childEnvironment());
+  const resident = start(env, []);
+  connection = await connect(resident);
   const initial = await connection.invoke("test_lifecycle_status");
   assert.equal(initial.panelExists, true);
   assert.equal(initial.trayExists, true, "The resident app did not create its tray object");
@@ -87,6 +75,8 @@ try {
 
   phase = "dashboard";
   await verifyDashboard(connection, legacy, report);
+  phase = "WorkBuddy synthetic portal and native hourglass";
+  await verifyWorkBuddy(connection, report);
 
   phase = "close and recreate";
   await connection.invoke("test_lifecycle_action", { action: "close-panel" });
@@ -101,8 +91,7 @@ try {
   for (let cycle = 0; cycle < cycles; cycle++) {
     const previousId = connection.id;
     await sendDestruction(connection, "destroy-panel");
-    connection.socket.close();
-    connection = await connect(resident, port, previousId);
+    connection = await connect(resident, previousId);
     const status = await connection.invoke("test_lifecycle_status");
     assert.equal(status.pid, resident.child.pid);
     assert.equal(status.panelExists, true);
@@ -115,15 +104,14 @@ try {
   await verifyTaskbar(connection, resident.child.pid, report);
 
   phase = "quit and restart";
-  await quit(connection, resident, port);
+  await quit(connection, resident);
   checkNativeLogs(resident.child.pid, cycles);
-  const relaunchPort = await freePort();
-  const relaunchEnv = { ...configureRoots(childEnvironment(relaunchPort)), WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview-relaunch") };
+  const relaunchEnv = { ...configureRoots(childEnvironment()), WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview-relaunch") };
   const fresh = start(relaunchEnv, ["--background"]);
-  connection = await connect(fresh, relaunchPort);
+  connection = await connect(fresh);
   await activate(connection, relaunchEnv);
   await verifyRelaunch(connection);
-  await quit(connection, fresh, relaunchPort);
+  await quit(connection, fresh);
   report.push({ check: "lifecycle and persisted layout", outcome: "passed", recreationCycles: cycles });
   console.log("PASS [lifecycle] Native close, three destroyed WebViews rebuilt, second-launch activation, quit, and full relaunch.");
   const skipped = report.some(check => check.outcome === "skipped");
@@ -138,7 +126,6 @@ try {
   }
   throw error;
 } finally {
-  connection?.socket.close();
   for (const process of owned.reverse()) stopOwnedProcess(process);
   if (existsSync(runtimeLog())) copyFileSync(runtimeLog(), path.join(evidence, "runtime.log"));
 }

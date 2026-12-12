@@ -123,11 +123,20 @@ async fn scan(
     };
     let memory = update_receiver(s, settings).await;
     let args = activity::snapshot_args(&s.dir, settings, None, resets);
+    // The resident reader and one-shot recovery share the same time budget.
+    // A hung reader must not make the user wait for two full timeouts.
+    let deadline = Instant::now() + snapshot_worker::SNAPSHOT_TIMEOUT;
     let result = match worker.snapshot(&s.helper, settings, &args).await {
         Ok(snapshot) => Ok(snapshot),
+        Err(error) if Instant::now() >= deadline => Err(error),
         Err(_) => {
             diagnostics::record("snapshot-retry", serde_json::json!({"mode":"one-shot"}));
-            snapshot_worker::capture_snapshot(&s.helper, settings, &args).await
+            tokio::time::timeout_at(
+                deadline,
+                snapshot_worker::capture_snapshot(&s.helper, settings, &args),
+            )
+            .await
+            .unwrap_or_else(|_| Err("本地数据读取超时，请稍后重试。".into()))
         }
     }
     .and_then(|snapshot| activity::ensure_zone(snapshot, settings));

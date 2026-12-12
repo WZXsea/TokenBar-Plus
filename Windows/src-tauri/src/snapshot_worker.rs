@@ -12,7 +12,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct SnapshotWorker {

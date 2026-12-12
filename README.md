@@ -4,17 +4,24 @@
 
 <h1 align="center">TokenBar Plus</h1>
 
-<p align="center">更关注生成速度的中文 macOS 菜单栏用量面板</p>
+<p align="center">在 macOS 菜单栏和 Windows 任务栏查看用量、额度与生成速度</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple">
   <img alt="Apple Silicon 已验证" src="https://img.shields.io/badge/Apple_Silicon-已验证-007AFF">
+  <img alt="Windows x64 开发版" src="https://img.shields.io/badge/Windows_x64-开发版-2167AC">
 </p>
 
-TokenBar Plus 是 [WZXsea](https://github.com/WZXsea) 基于 [wuruoye / TokenBar](https://github.com/wuruoye/TokenBar) 制作的独立改进版本。原作者 **wuruoye** 提供了原生菜单栏应用、多平台额度查询、本地日志解析与用量统计等基础能力；本仓库在此基础上增加中文界面、速度可视化、布局定制及统计交互改进。
+TokenBar Plus 是 [WZXsea](https://github.com/WZXsea) 基于 [wuruoye / TokenBar](https://github.com/wuruoye/TokenBar) 制作的独立改进版本。原作者 wuruoye 提供了原生菜单栏应用、任务栏集成、多平台额度查询、本地日志解析与用量统计等基础能力。本仓库在此基础上增加中文界面、速度可视化、布局定制及统计交互改进。
 
 衍生基点为上游提交 [`e1b7434`](https://github.com/wuruoye/TokenBar/commit/e1b743466705a497a19149c9af5a7f465e47e902)。项目沿用 [MIT 许可证](LICENSE)，保留原作者版权声明。来源与改进范围见 [上游说明](docs/UPSTREAM.md)，原版完整文档见 [README.upstream.md](README.upstream.md)。
+
+## 试用 Windows x64 开发版
+
+在 [桌面端构建记录](https://github.com/WZXsea/TokenBar-Plus/actions/workflows/build.yml) 选择 `codex/windows-parity` 分支中检查通过的提交，登录 GitHub 后下载对应的 `TokenBar-Windows-x64-…`。解压后用 PowerShell 的 `Get-FileHash` 对照随包的 `SHA256SUMS.txt`，再运行以 `_x64-setup.exe` 结尾的安装器。测试包保留七天，正式版本另见 [Releases](https://github.com/WZXsea/TokenBar-Plus/releases)。
+
+在任务栏点击平台可打开详情，再点同一平台即可收起。空间不足时可从托盘打开。首次启用 ZCode 或 WorkBuddy 时，若未自动发现本机记录，请在设置里勾选对应平台并检查数据目录。有关目录、安装、旧设置迁移和验收范围，见 [Windows 指南](Windows/README.md)。
 
 ## 界面预览
 
@@ -48,7 +55,9 @@ TokenBar Plus 是 [WZXsea](https://github.com/WZXsea) 基于 [wuruoye / TokenBar
 
 安装并使用 WorkBuddy 后，打开 TokenBar 的 WorkBuddy 标签即可查看本机模型调用。TokenBar 在调用结束后更新曲线，按输出 token（含推理）除以扣除首 token 等待后的时长计算生成速率，并按模型统计。适配已在 macOS 的 WorkBuddy 5.13.0 上核对。
 
-首次查看账户积分时，在积分栏点击「连接 WorkBuddy 官网」，登录后关闭账户窗口。TokenBar 使用官网会话刷新总余额、积分分组及页面提供的刷新或到期时间。也可以从「设置 → 平台」重新连接账号。
+首次查看账户积分时，在积分栏点击「连接 WorkBuddy 官网」，登录后关闭账户窗口。TokenBar 使用官网会话刷新总余额、积分分组及页面提供的刷新或到期时间。Windows 将官网会话保存在专用的 WebView2 用户目录中，账户积分及账单留在本机。
+
+开发版的上仓表示剩余积分，下仓表示按统计时区归日的今日官网扣费。颜色按可核实的来源分配。点击余额可原位切换来源和占比，轻点沙漏可让沙面抖动。只有同一账户、同一天的完整账单新增扣费与余额降幅吻合时才会落沙。七日记录用「部分」或星号标明覆盖不全的日期，用「—」表示缺少账单。
 
 ### ZCode 与第三方模型
 
@@ -127,7 +136,7 @@ ZCode 显示为独立平台，可在“设置 → 显示 ZCode”中切换。统
 
 价格单位为 **美元／百万 Token**。自定义单价用于对应模型的本地估算，便于适配自建网关或实际计费方案。界面中的估算金额与服务商账单具有不同的数据来源，应结合实际账单核对。
 
-## 快速开始
+## 在 macOS 上安装
 
 GitHub 预览版 [v0.1.2-plus.1](https://github.com/WZXsea/TokenBar-Plus/releases/tag/v0.1.2-plus.1)适用于 macOS 14+、Apple Silicon（M 系列芯片）。首选 [DMG 安装器](https://github.com/WZXsea/TokenBar-Plus/releases/download/v0.1.2-plus.1/TokenBar-Plus-v0.1.2-plus.1-macos-arm64.dmg)，也可下载 [ZIP 压缩包](https://github.com/WZXsea/TokenBar-Plus/releases/download/v0.1.2-plus.1/TokenBar-Plus-v0.1.2-plus.1-macos-arm64.zip)和 [SHA256SUMS.txt 校验文件](https://github.com/WZXsea/TokenBar-Plus/releases/download/v0.1.2-plus.1/SHA256SUMS.txt)。更早版本见 [GitHub Releases](https://github.com/WZXsea/TokenBar-Plus/releases)。
 
@@ -156,7 +165,7 @@ bash Scripts/install_app.sh
 
 常用快捷键：`⌘R` 刷新、`⌘,` 设置、`⌘Q` 退出。
 
-本项目沿用上游的 Codex、Claude Code、Grok Build、Antigravity 支持，新增 ZCode 与 WorkBuddy 本地用量接入，同时保留仓库中的 Windows、同步服务代码。本分支的界面改进与运行验收主要覆盖 macOS，其他平台的安装与能力说明见 [上游文档](README.upstream.md)、[Windows 文档](Windows/README.md)。本项目独立维护，与相关平台厂商之间的关系为第三方工具。
+两端都支持 Codex、Claude Code、Grok Build、Antigravity、ZCode 与 WorkBuddy。macOS 保留 SwiftUI 和 AppKit，Windows 使用 Tauri、WebView2 与 Win32。两端共用 Rust 用量解析、积分计算、官网页面读取脚本和 Box2D 沙漏物理引擎。生成速度使用同一组[固定样本](Tests/ParityFixtures)进行对照。本项目独立维护，属于第三方工具。
 
 ## 统计口径
 

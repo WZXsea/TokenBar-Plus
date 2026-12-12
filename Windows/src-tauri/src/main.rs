@@ -3,6 +3,10 @@
 mod activity;
 mod diagnostics;
 mod lifecycle;
+#[cfg(all(windows, feature = "ui-test", not(debug_assertions)))]
+compile_error!("The UI test driver must never be included in a release build");
+#[cfg(all(windows, feature = "ui-test"))]
+mod native_verification;
 mod process;
 mod queries;
 mod quota;
@@ -612,6 +616,7 @@ fn main() {
     #[cfg(all(windows, feature = "ui-test"))]
     let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
         Box::new(command_handler![
+            workbuddy::portal::test_portal_sample,
             test_taskbar_click,
             test_lifecycle_action,
             test_lifecycle_status
@@ -799,6 +804,8 @@ fn main() {
                     );
                 }
             });
+            #[cfg(all(windows, feature = "ui-test"))]
+            native_verification::start(handle.clone());
             refresh::start(handle.clone());
             workbuddy::portal::schedule(handle.clone());
             queries::schedule_update_checks(handle);
@@ -891,6 +898,7 @@ async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<
 #[tauri::command]
 fn test_lifecycle_status(app: tauri::AppHandle) -> serde_json::Value {
     serde_json::json!({"pid":std::process::id(),"panelExists":app.get_webview_window("main").is_some(),
+        "sand":state(&app).sand.counters(),
         "trayExists":app.tray_by_id("tokenbar").is_some(),"taskbar":state(&app).taskbar.status()})
 }
 

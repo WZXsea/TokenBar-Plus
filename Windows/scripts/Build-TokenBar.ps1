@@ -1,6 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([switch]$SkipTests, [switch]$NoInstaller)
+param([switch]$SkipTests, [switch]$NoInstaller, [switch]$PrepareNativeTests)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -38,7 +38,13 @@ try {
 
     Push-Location $projectRoot
     try {
-        & cargo build --manifest-path ../Helper/Cargo.toml --release --locked
+        $profile = 'release'
+        if ($PrepareNativeTests) {
+            $profile = 'debug'
+            & cargo build --manifest-path ../Helper/Cargo.toml --locked --bin tokenbar-helper
+        } else {
+            & cargo build --manifest-path ../Helper/Cargo.toml --release --locked --bin tokenbar-helper
+        }
         if ($LASTEXITCODE -ne 0) { throw 'tokenbar-helper build failed.' }
         $hostLine = & rustc -vV | Select-String '^host: '
         $targetTriple = $hostLine.ToString().Substring(6).Trim()
@@ -49,7 +55,7 @@ try {
         New-Item -ItemType Directory -Force -Path $binaryDirectory | Out-Null
         $helperMetadata = & cargo metadata --manifest-path ../Helper/Cargo.toml --locked --no-deps --format-version 1
         if ($LASTEXITCODE -ne 0) { throw 'Could not locate the helper build directory.' }
-        $sourceHelper = Join-Path ($helperMetadata | ConvertFrom-Json).target_directory 'release/tokenbar-helper.exe'
+        $sourceHelper = Join-Path ($helperMetadata | ConvertFrom-Json).target_directory "$profile/tokenbar-helper.exe"
         $appMetadata = & cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1
         if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Windows build directory.' }
         $appMetadata = $appMetadata | ConvertFrom-Json
@@ -73,6 +79,7 @@ try {
         }
         & node scripts/licenses.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Dependency license generation failed.' }
+        if ($PrepareNativeTests) { return }
         if ($NoInstaller) { & npm.cmd run tauri -- build --no-bundle -- --locked }
         else { & npm.cmd run package }
         if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }

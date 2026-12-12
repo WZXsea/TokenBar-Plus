@@ -134,7 +134,11 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows x64
+    name: Windows x64 / ${{ matrix.stage }}
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [native, installer]
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -158,15 +162,23 @@ jobs:
           package-manager-cache: false
 
       - name: Test Rust helper
+        if: matrix.stage == 'native'
         run: cargo test --manifest-path Helper/Cargo.toml --locked
 
       - name: Test Rust sync client
+        if: matrix.stage == 'native'
         run: cargo test --manifest-path Sync/Cargo.toml --locked --target-dir Helper/target
 
-      - name: Test and package Windows app
-        run: ./Windows/scripts/Build-TokenBar.ps1
+      - name: Test frontend, MSVC backend and shared physics
+        if: matrix.stage == 'native'
+        run: ./Windows/scripts/Build-TokenBar.ps1 -PrepareNativeTests
+
+      - name: Build the release binary and NSIS installer
+        if: matrix.stage == 'installer'
+        run: ./Windows/scripts/Build-TokenBar.ps1 -SkipTests
 
       - name: Verify and stage Windows installer
+        if: matrix.stage == 'installer'
         run: |
           $installers = @(Get-ChildItem -LiteralPath 'Windows/src-tauri/target/release/bundle/nsis' -File -Filter '*.exe')
           if ($installers.Count -ne 1 -or $installers[0].Name -notlike '*_x64-setup.exe') {
@@ -193,6 +205,7 @@ jobs:
           "${hash}  $($installer.Name)" | Set-Content -LiteralPath (Join-Path $artifactDirectory 'SHA256SUMS.txt') -Encoding ascii
 
       - name: Upload Windows installer
+        if: matrix.stage == 'installer'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TokenBar-Windows-x64-${{ github.sha }}
@@ -202,12 +215,13 @@ jobs:
           compression-level: 0
 
       - name: Verify the native Windows application with synthetic data
+        if: matrix.stage == 'native'
         id: native
         timeout-minutes: 20
         run: pwsh -NoProfile -File ./Windows/scripts/Test-TokenBarNative.ps1
 
       - name: Keep the native test report and synthetic panel captures
-        if: always() && steps.native.outcome != 'skipped'
+        if: always() && matrix.stage == 'native' && steps.native.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TokenBar-native-checks-${{ github.sha }}
