@@ -3,12 +3,13 @@ import TokenBarCore
 
 /// The curve interpolates recorded values; each model has an independent path.
 struct SpeedTrendChartView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 72
     let points: [SpeedTrendPoint]
-    let accentColor: Color
+    let colors: [String: Color]
     @State private var hoveredIndex: Int?
 
-    static func modelColor(model: String, accentColor: Color) -> Color {
+    nonisolated static func modelColor(model: String, accentColor: Color) -> Color {
         guard !model.isEmpty else { return accentColor }
         let hash = model.utf8.reduce(UInt64(5381)) { ($0 &* 33) ^ UInt64($1) }
         return Color(hue: Double(hash % 997) / 997, saturation: 0.72, brightness: 0.76)
@@ -25,32 +26,30 @@ struct SpeedTrendChartView: View {
                 ForEach(self.models, id: \.self) { model in
                     let indices = self.points.indices.filter { self.points[$0].model == model }
                     let samples = indices.map { locations[$0] }
-                    let color = Self.modelColor(model: model, accentColor: self.accentColor)
+                    let color = self.colors[model] ?? self.skin.line
                     let curve = SpeedTrendChartGeometry.curve(points: samples)
                     if samples.count > 1, let first = samples.first, let last = samples.last {
-                        Path { path in
-                            path.addPath(curve)
-                            path.addLine(to: CGPoint(x: last.x, y: rect.maxY))
-                            path.addLine(to: CGPoint(x: first.x, y: rect.maxY))
-                            path.closeSubpath()
+                        self.seriesPath(curve, first: first, last: last, baseline: rect.maxY, color: color)
+                    }
+                    if self.skin.chartStyle == .dots {
+                        ForEach(indices.filter { !scale.overflowIndices.contains($0) }, id: \.self) { index in
+                            Circle().fill(color).frame(width: 2.8, height: 2.8).position(locations[index])
                         }
-                        .fill(LinearGradient(colors: [color.opacity(0.15), color.opacity(0.015)],
-                                             startPoint: .top, endPoint: .bottom))
-                        curve.stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                     }
                     if let index = self.hoveredIndex.flatMap({ indices.contains($0) ? $0 : nil }) ?? indices.last,
                        !scale.overflowIndices.contains(index) {
-                        Circle().fill(color).frame(width: 4, height: 4).position(locations[index])
+                        RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 2)
+                            .fill(color).frame(width: 4, height: 4).position(locations[index])
                     }
                     ForEach(indices.filter { scale.overflowIndices.contains($0) }, id: \.self) { index in
                         Image(systemName: "arrowtriangle.up.fill")
-                            .font(.system(size: 6, weight: .bold)).foregroundStyle(color)
+                            .font(self.skin.body(6, weight: .bold)).foregroundStyle(color)
                             .position(locations[index])
                     }
                 }
                 if self.points.isEmpty {
                     Text("等待有效速率样本")
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        .font(self.skin.body(9.5)).foregroundStyle(self.skin.secondary)
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
                 }
@@ -59,14 +58,15 @@ struct SpeedTrendChartView: View {
                 if let index = self.hoveredIndex, self.points.indices.contains(index) {
                     let point = self.points[index]
                     Text("\(scale.overflowIndices.contains(index) ? "↑ " : "")\(point.isSubagent ? "子" : "主") · \(point.model.isEmpty ? "" : point.model + " · ")\(Self.rateText(point.tokensPerSecond)) tok/s · \(Self.sampleTimeText(point))")
-                        .font(.system(size: 9)).monospacedDigit().foregroundStyle(.primary)
+                        .font(self.skin.dashboardMetric(9, weight: .regular, classicDesign: .default))
+                        .monospacedDigit().foregroundStyle(self.skin.primary)
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .padding(.horizontal, 4).padding(.vertical, 2)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 3))
+                        .dashboardPopup(self.skin, radius: 3)
                         .allowsHitTesting(false)
                 } else if !scale.overflowIndices.isEmpty {
                     Text("↑ \(scale.overflowIndices.count) 个超界样本")
-                        .font(.system(size: 8)).foregroundStyle(.secondary)
+                        .font(self.skin.body(8)).foregroundStyle(self.skin.secondary)
                         .allowsHitTesting(false)
                 }
             }
@@ -90,6 +90,30 @@ struct SpeedTrendChartView: View {
 
     private var models: [String] { Array(Set(self.points.map(\.model))).sorted() }
 
+    @ViewBuilder
+    private func seriesPath(_ curve: Path, first: CGPoint, last: CGPoint, baseline: CGFloat, color: Color) -> some View {
+        let showsArea = self.skin.chartStyle != .dots && self.skin.chartStyle != .steps
+        let segmented = self.skin.id == .vfd
+        if showsArea {
+            Path { path in
+                path.addPath(curve)
+                path.addLine(to: CGPoint(x: last.x, y: baseline))
+                path.addLine(to: CGPoint(x: first.x, y: baseline))
+                path.closeSubpath()
+            }
+            .fill(LinearGradient(
+                colors: self.skin.isClassic ? [color.opacity(0.15), color.opacity(0.015)]
+                    : [color.opacity(self.skin.id == .celadon ? 0.36 : 0.2), self.skin.area.opacity(0.42)],
+                startPoint: .top, endPoint: .bottom))
+        }
+        curve.stroke(color, style: StrokeStyle(
+            lineWidth: self.skin.isClassic ? 1.6 : self.skin.lineWidth,
+            lineCap: segmented ? .square : .round,
+            lineJoin: .round,
+            dash: segmented ? [3, 1.7] : []))
+            .shadow(color: color.opacity(self.skin.glow > 0 ? 0.55 : 0), radius: min(4, self.skin.glow))
+    }
+
     private func locations(in rect: CGRect, maximum: Double) -> [CGPoint] {
         let times = Array(Set(self.points.map(\.endedAtMs))).sorted()
         let first = Double(times.first ?? 0)
@@ -103,6 +127,11 @@ struct SpeedTrendChartView: View {
 
     private func axes(in rect: CGRect, maximum: Double) -> some View {
         ZStack(alignment: .topLeading) {
+            if !self.skin.isClassic {
+                DashboardChartGrid(skin: self.skin)
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+            }
             ForEach(0 ..< 3) { index in
                 let fraction = CGFloat(index) / 2
                 let y = rect.maxY - fraction * rect.height
@@ -110,26 +139,29 @@ struct SpeedTrendChartView: View {
                     path.move(to: CGPoint(x: rect.minX, y: y))
                     path.addLine(to: CGPoint(x: rect.maxX, y: y))
                 }
-                .stroke(Color.secondary.opacity(index == 0 ? 0.3 : 0.16),
-                        style: StrokeStyle(lineWidth: 0.5, dash: index == 0 ? [] : [2, 3]))
+                .stroke(self.skin.isClassic ? Color.secondary.opacity(index == 0 ? 0.3 : 0.16)
+                    : (index == 0 ? self.skin.axis.opacity(0.5) : self.skin.grid),
+                    style: StrokeStyle(lineWidth: 0.5, dash: index == 0 || self.skin.chartStyle == .line ? [] : [2, 3]))
                 Text(Self.axisText(maximum * Double(fraction)))
-                    .font(.system(size: 8)).monospacedDigit().foregroundStyle(.secondary)
+                    .font(self.skin.dashboardMetric(8, weight: .regular, classicDesign: .default))
+                    .monospacedDigit().foregroundStyle(self.skin.axis)
                     .frame(width: 27, alignment: .trailing).position(x: 13.5, y: y)
             }
             Path { path in
                 path.move(to: CGPoint(x: rect.minX, y: rect.minY))
                 path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
             }
-            .stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
+            .stroke(self.skin.isClassic ? Color.secondary.opacity(0.3) : self.skin.axis.opacity(0.5), lineWidth: 0.5)
             Text("tok/s")
-                .font(.system(size: 7.5)).foregroundStyle(.secondary)
+                .font(self.skin.body(7.5)).foregroundStyle(self.skin.axis)
                 .position(x: 13.5, y: rect.maxY + 10)
             HStack {
                 Text(self.axisTimeText(self.points.map(\.endedAtMs).min()))
                 Spacer()
                 Text(self.axisTimeText(self.points.map(\.endedAtMs).max()))
             }
-            .font(.system(size: 8)).foregroundStyle(.secondary)
+            .font(self.skin.dashboardMetric(8, weight: .regular, classicDesign: .default))
+            .foregroundStyle(self.skin.axis)
             .frame(width: rect.width)
             .fixedSize(horizontal: false, vertical: true)
             .position(x: rect.midX, y: rect.maxY + 10)

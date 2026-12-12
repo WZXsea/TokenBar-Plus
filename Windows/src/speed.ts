@@ -7,7 +7,18 @@ export function modelColor(model: string): string {
   for (const byte of new TextEncoder().encode(model)) {
     hash = BigInt.asUintN(64, (hash * 33n) ^ BigInt(byte));
   }
-  return "hsl(" + Number(hash % 997n) * 360 / 997 + " 56.25% 48.64%)";
+  const original = "hsl(" + Number(hash % 997n) * 360 / 997 + " 56.25% 48.64%)";
+  const theme = "var(--model-tone-" + Number(hash % 8n) + ", " + original + ")";
+  return "color-mix(in srgb, " + theme + " 76%, " + original + ")";
+}
+
+export function speedSeriesColors(models: readonly string[]): Map<string, string> {
+  const ordered = [...new Set(models)].sort();
+  return new Map(ordered.map((name, index) => {
+    const hue = (index * 137.508 + 198) % 360;
+    const fallback = ordered.length === 1 ? "var(--accent)" : "hsl(" + hue.toFixed(3) + " 72% 53%)";
+    return [name, "var(--speed-series-" + index + ", " + fallback + ")"];
+  }));
 }
 
 export const speedIdleAfterMs = 60_000;
@@ -87,6 +98,11 @@ export function speedChartScale(points: SpeedPoint[]) {
 }
 
 export interface PlotPoint { x: number; y: number }
+
+export function speedSteps(points: PlotPoint[]): string {
+  const [first, ...rest] = points;
+  return first ? "M" + first.x + " " + first.y + rest.map(point => " H" + point.x + " V" + point.y).join("") : "";
+}
 
 export function speedPath(points: PlotPoint[]): string {
   if (!points.length) return "";

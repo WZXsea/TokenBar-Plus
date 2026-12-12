@@ -198,7 +198,32 @@ public enum TokenBarStatusMetric: String, CaseIterable, Codable, Identifiable, S
 @MainActor
 @Observable
 public final class TokenBarSettings {
-    public static let shared = TokenBarSettings()
+    public static let shared: TokenBarSettings = {
+        #if DEBUG
+        // Preview output must never edit the signed-in user's preferences.
+        let environment = ProcessInfo.processInfo.environment
+        if environment["TOKENBAR_DEMO_MODE"] == "1",
+           let isolated = UserDefaults(suiteName: "com.wuruoye.TokenBar.Demo") {
+            let preferences = TokenBarSettings(defaults: isolated)
+            preferences.resetToDefaults()
+            preferences.monitorsCodexMemory = false
+            preferences.theme = .purple
+            preferences.appearance.skin = environment["TOKENBAR_DEMO_SKIN"]
+                .flatMap(TokenBarSkinID.init(rawValue:)) ?? .glass
+            preferences.appearance.compact = environment["TOKENBAR_DEMO_COMPACT"] == "1"
+            preferences.appearance.textureEnabled = environment["TOKENBAR_DEMO_TEXTURE"] != "0"
+            preferences.showsClaude = environment["TOKENBAR_DEMO_SHOWS_CLAUDE"] != "0"
+            preferences.showsGrok = environment["TOKENBAR_DEMO_SHOWS_GROK"] != "0"
+            preferences.showsAntigravity = environment["TOKENBAR_DEMO_SHOWS_ANTIGRAVITY"] != "0"
+            preferences.showsZCode = environment["TOKENBAR_DEMO_SHOWS_ZCODE"] == "1"
+                || environment["TOKENBAR_DEMO_SCOPE"] == "zcode"
+            preferences.showsWorkBuddy = environment["TOKENBAR_DEMO_SHOWS_WORKBUDDY"] == "1"
+                || environment["TOKENBAR_DEMO_SCOPE"] == "workbuddy"
+            return preferences
+        }
+        #endif
+        return TokenBarSettings()
+    }()
     public static let defaultTheme = TokenBarTheme.system
     public static let defaultRecentSessionCount = TokenBarRecentSessionCount.three
     public static let defaultRefreshInterval = TokenBarRefreshInterval.fiveMinutes
@@ -236,6 +261,16 @@ public final class TokenBarSettings {
 
     public var theme: TokenBarTheme {
         didSet { self.defaults.set(self.theme.rawValue, forKey: self.keys.theme) }
+    }
+
+    /// Stored separately from the original accent. Switching skins must not
+    /// change dashboard scope, visibility, timing, pricing or the sync identity.
+    public var appearance: TokenBarAppearancePreferences {
+        didSet {
+            if self.appearance != oldValue {
+                self.appearance.store(in: self.defaults, key: self.keys.appearance)
+            }
+        }
     }
 
     public var recentSessionCount: TokenBarRecentSessionCount {
@@ -390,6 +425,9 @@ public final class TokenBarSettings {
     {
         self.defaults = defaults
         self.keys = Keys(prefix: keyPrefix)
+        // Detect an upgrade before this initializer seeds identity and section keys.
+        self.appearance = TokenBarAppearancePreferences.load(
+            from: defaults, key: self.keys.appearance, prefix: keyPrefix)
         self.theme = defaults.string(forKey: self.keys.theme)
             .flatMap(TokenBarTheme.init(rawValue:)) ?? Self.defaultTheme
         self.recentSessionCount = TokenBarRecentSessionCount(
@@ -493,8 +531,13 @@ public final class TokenBarSettings {
         self.dashboardSectionOrder = order
     }
 
-    public func resetToDefaults() {
+    public func resetAppearance() {
+        self.appearance = TokenBarAppearancePreferences()
         self.theme = Self.defaultTheme
+    }
+
+    public func resetToDefaults() {
+        self.resetAppearance()
         self.recentSessionCount = Self.defaultRecentSessionCount
         self.refreshInterval = Self.defaultRefreshInterval
         self.statusBarTopMetric = Self.defaultStatusBarTopMetric
@@ -527,6 +570,7 @@ public final class TokenBarSettings {
     }
 
     private struct Keys {
+        let appearance: String
         let theme: String
         let recentSessionCount: String
         let refreshInterval: String
@@ -554,6 +598,7 @@ public final class TokenBarSettings {
         let hiddenDashboardSections: String
 
         init(prefix: String) {
+            self.appearance = "\(prefix).appearance"
             self.theme = "\(prefix).theme"
             self.recentSessionCount = "\(prefix).recentSessionCount"
             self.refreshInterval = "\(prefix).refreshInterval"

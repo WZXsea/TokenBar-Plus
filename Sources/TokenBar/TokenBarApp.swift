@@ -22,7 +22,8 @@ struct TokenBarApp: App {
                 },
                 pricingStore: self.appDelegate.modelPricingStore,
                 priceQuoteService: self.appDelegate.modelPriceQuoteService,
-                observedPricingModels: self.appDelegate.observedPricingModels)
+                observedPricingModels: self.appDelegate.observedPricingModels,
+                onReturnToApp: { self.appDelegate.presentDashboard() })
         }
     }
 }

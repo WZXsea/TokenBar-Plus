@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 protocol TokenMenuHighlighting: AnyObject {
@@ -6,7 +7,7 @@ protocol TokenMenuHighlighting: AnyObject {
 }
 
 @MainActor
-final class TokenMenuRowView: NSView, TokenMenuHighlighting {
+final class TokenMenuRowView: NSView, TokenMenuHighlighting, TokenBarSkinRow {
     static let rowHeight: CGFloat = 42
     static let compactRowHeight: CGFloat = 26
 
@@ -23,6 +24,7 @@ final class TokenMenuRowView: NSView, TokenMenuHighlighting {
     private let chevronView = NSImageView()
     private var showsChevron = false
     private var isMenuHighlighted = false
+    private var skin = TokenBarSkinStyle.classic
     private var isPressed = false
 
     init(width: CGFloat, compact: Bool = false) {
@@ -89,7 +91,19 @@ final class TokenMenuRowView: NSView, TokenMenuHighlighting {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var allowsVibrancy: Bool { true }
+    override var allowsVibrancy: Bool { self.skin.isClassic }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        self.tokenBarMenuAttachmentChanged()
+    }
+
+    func applySkin(_ skin: TokenBarSkinStyle) {
+        guard self.skin != skin else { return }
+        self.skin = skin
+        self.updateColors()
+        self.needsDisplay = true
+    }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: self.fixedWidth, height: self.compact ? Self.compactRowHeight : Self.rowHeight)
@@ -234,13 +248,7 @@ final class TokenMenuRowView: NSView, TokenMenuHighlighting {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard self.isMenuHighlighted else { return }
-
-        NSColor.selectedContentBackgroundColor.setFill()
-        NSBezierPath(
-            roundedRect: self.bounds.insetBy(dx: 5, dy: 2),
-            xRadius: 5,
-            yRadius: 5).fill()
+        self.skin.drawMenuBase(in: self.bounds, selected: self.isMenuHighlighted, insetY: 2)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -373,7 +381,20 @@ final class TokenMenuRowView: NSView, TokenMenuHighlighting {
     }
 
     private func updateColors() {
-        if self.isMenuHighlighted {
+        if !self.skin.isClassic {
+            let ink = NSColor(self.isMenuHighlighted ? self.skin.onSelected : self.skin.primary)
+            let detail = self.isMenuHighlighted ? ink : NSColor(self.skin.secondary)
+            let badge = self.isMenuHighlighted ? ink : NSColor(self.skin.badge)
+            self.titleField.textColor = ink
+            self.badgeField.textColor = badge
+            self.badgeField.backgroundColor = badge.withAlphaComponent(0.085)
+            self.badgeField.layer?.borderColor = badge.withAlphaComponent(0.42).cgColor
+            self.costField.textColor = self.isMenuHighlighted ? ink : NSColor(self.skin.cost)
+            self.rateField.textColor = self.isMenuHighlighted ? ink : NSColor(self.skin.speed)
+            self.detailField.textColor = detail
+            self.trailingField.textColor = detail
+            self.chevronView.contentTintColor = detail
+        } else if self.isMenuHighlighted {
             self.titleField.textColor = .selectedMenuItemTextColor
             self.badgeField.textColor = .selectedMenuItemTextColor
             self.badgeField.backgroundColor = .selectedMenuItemTextColor.withAlphaComponent(0.16)

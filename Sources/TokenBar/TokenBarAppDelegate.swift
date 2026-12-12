@@ -4,7 +4,14 @@ import TokenBarCore
 @MainActor
 final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
     let memoryTelemetryController = MemoryTelemetryController()
-    let activitySyncController = ActivitySyncController(settings: .shared)
+    let activitySyncController: ActivitySyncController = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["TOKENBAR_DEMO_MODE"] == "1" {
+            return ActivitySyncController(settings: .shared, credentials: DemoActivitySyncCredentialStore())
+        }
+        #endif
+        return ActivitySyncController(settings: .shared)
+    }()
     let modelPricingStore = ModelPricingStore.shared
     private let openAIPricingCatalog = OpenAIPricingCatalogUpdater()
     private let anthropicPricingCatalog = AnthropicPricingCatalogUpdater()
@@ -88,6 +95,28 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         let environment = ProcessInfo.processInfo.environment
+        if environment["TOKENBAR_DEMO_MODE"] == "1", let destination = environment["TOKENBAR_RENDER_SKINS"] {
+            self.previewTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { NSApplication.shared.terminate(nil) }
+                await self.model.start()
+                let directory = URL(fileURLWithPath: destination, isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    for id in TokenBarSkinID.allCases {
+                        try autoreleasepool {
+                            try DemoPreviewRenderer.render(
+                                model: self.model,
+                                path: directory.appendingPathComponent(id.rawValue + ".png").path,
+                                skinID: id)
+                        }
+                    }
+                } catch {
+                    FileHandle.standardError.write(Data("Skin rendering failed \(error)\n".utf8))
+                }
+            }
+            return
+        }
         if let previewPath = environment["TOKENBAR_RENDER_PREVIEW"] {
             self.previewTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -131,7 +160,10 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if let previewPath = environment["TOKENBAR_RENDER_SETTINGS_PREVIEW"] {
-            try? DemoPreviewRenderer.renderSettings(path: previewPath)
+            let page = SettingsPage.allCases.first { String(describing: $0) == environment["TOKENBAR_DEMO_SETTINGS_PAGE"] }
+            let small = environment["TOKENBAR_DEMO_SMALL_WINDOW"] == "1"
+            try? DemoPreviewRenderer.renderSettings(path: previewPath, page: page ?? .general,
+                size: small ? .init(width: 610, height: 426) : .init(width: 860, height: 650))
             NSApplication.shared.terminate(nil)
             return
         }
@@ -246,9 +278,16 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
                 },
                 pricingStore: self.modelPricingStore,
                 priceQuoteService: self.modelPriceQuoteService,
-                observedPricingModels: self.observedPricingModels)
+                observedPricingModels: self.observedPricingModels,
+                onReturnToApp: { [weak self] in
+                    self?.presentDashboard()
+                })
         }
         self.settingsWindowController?.show()
+    }
+
+    func presentDashboard() {
+        DispatchQueue.main.async { [weak self] in self?.statusController?.presentDashboard() }
     }
 
     func testResetAnimation() {

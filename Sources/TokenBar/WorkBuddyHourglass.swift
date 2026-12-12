@@ -10,6 +10,7 @@ struct WorkBuddyHourglass: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.tokenBarSkin) private var skin
     @StateObject private var sand = WorkBuddyPhysicalSand()
     @State private var flow = WorkBuddyHourglassFlow.idle
 
@@ -39,7 +40,7 @@ struct WorkBuddyHourglass: View {
             let scale = min(size.width / 104, size.height / 128)
             artwork.translateBy(x: (size.width - 104 * scale) / 2, y: (size.height - 128 * scale) / 2)
             artwork.scaleBy(x: scale, y: scale)
-            WorkBuddyHourglassArtwork(dark: state.dark).draw(sand: snapshot.image, in: artwork)
+            WorkBuddyHourglassArtwork(dark: state.dark).draw(sand: snapshot.image, skin: self.skin, in: artwork)
         }
         .aspectRatio(104.0 / 128.0, contentMode: .fit)
         .preference(key: WorkBuddyVisibleSand.self,
@@ -214,23 +215,32 @@ struct WorkBuddyHourglassArtwork {
         Self.color(dark ? 0xe88696 : 0xb54f61)
     }
 
-    func draw(sand: CGImage, in context: GraphicsContext) {
-        let frameInk = self.color(0x554b3e, 0xd1c2a9)
-        let glass = self.color(0xe4efec, 0x344740)
-        let glassEdge = self.color(0x9ab7af, 0x86a49c)
-        let glassLight = self.color(0xffffff, 0xc5dcd3)
-        let capFace = self.color(0xe7c691, 0xb09470)
-        let capSide = self.color(0xb18b55, 0x806c50)
-        let grainLight = self.color(0xffe5b1, 0xffe1aa)
+    func draw(sand: CGImage, skin: TokenBarSkinStyle, in context: GraphicsContext) {
+        let frameInk = skin.isClassic ? self.color(0x554b3e, 0xd1c2a9)
+            : (skin.usesSquareLegend ? skin.primary : skin.accent.opacity(0.78))
+        let glass = skin.isClassic ? self.color(0xe4efec, 0x344740) : skin.surface
+        let glassEdge = skin.isClassic ? self.color(0x9ab7af, 0x86a49c) : skin.accent
+        let glassLight = skin.isClassic ? self.color(0xffffff, 0xc5dcd3)
+            : (skin.isDark ? skin.accent.opacity(0.75) : .white)
+        let capFace = skin.isClassic ? self.color(0xe7c691, 0xb09470) : skin.elevated
+        let capSide = skin.isClassic ? self.color(0xb18b55, 0x806c50) : skin.background
+        let grainLight = skin.isClassic ? self.color(0xffe5b1, 0xffe1aa) : skin.accent
+        let glassWidth = skin.isClassic ? 1.65 : max(1.25, skin.borderWidth)
+        let capWidth = skin.isClassic ? 1.45 : max(1, skin.borderWidth)
 
         context.fill(Path(ellipseIn: CGRect(x: 17, y: 116.8, width: 72, height: 4.4)),
                      with: .color(frameInk.opacity(0.09)))
         context.fill(Self.bulb, with: .color(glass))
-        context.stroke(Self.bulb, with: .color(frameInk), style: StrokeStyle(lineWidth: 1.65, lineJoin: .round))
+        if !skin.isClassic, skin.hasCards || skin.glow > 0 {
+            context.fill(Self.bulb, with: .linearGradient(
+                Gradient(colors: [skin.accent.opacity(0.15), .clear, skin.accent.opacity(0.08)]),
+                startPoint: CGPoint(x: 28, y: 18), endPoint: CGPoint(x: 79, y: 112)))
+        }
+        context.stroke(Self.bulb, with: .color(frameInk), style: StrokeStyle(lineWidth: glassWidth, lineJoin: .round))
 
         context.drawLayer { bulb in
             bulb.clip(to: Self.bulb)
-            bulb.fill(Self.glassFacet, with: .color(glassEdge.opacity(0.26)))
+            bulb.fill(Self.glassFacet, with: .color(glassEdge.opacity(skin.isClassic ? 0.26 : 0.12)))
             bulb.draw(Image(decorative: sand, scale: 1), in: CGRect(x: 0, y: 0, width: 104, height: 128))
             bulb.stroke(Self.glassGlintUpper, with: .color(glassLight.opacity(0.83)),
                         style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
@@ -239,13 +249,17 @@ struct WorkBuddyHourglassArtwork {
         }
 
         for cap in Self.caps {
-            let outline = StrokeStyle(lineWidth: 1.45, lineJoin: .round)
+            let outline = StrokeStyle(lineWidth: capWidth, lineJoin: .round)
             context.fill(cap.side, with: .color(capSide))
             context.stroke(cap.side, with: .color(frameInk), style: outline)
             context.fill(cap.face, with: .color(capFace))
             context.stroke(cap.face, with: .color(frameInk), style: outline)
         }
-        context.stroke(Self.capGlints, with: .color(grainLight), style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
+        if !skin.isClassic, skin.usesSegmentedMeter {
+            context.stroke(Self.capGlints, with: .color(grainLight), style: StrokeStyle(lineWidth: 0.9, dash: [3, 2]))
+        } else {
+            context.stroke(Self.capGlints, with: .color(grainLight), style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
+        }
     }
 
     private func color(_ light: UInt32, _ dark: UInt32) -> Color {

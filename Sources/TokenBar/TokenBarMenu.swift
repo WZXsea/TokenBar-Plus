@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 protocol TokenBarMenuPersistentActionDelegate: AnyObject {
     func performPersistentRefresh()
@@ -6,6 +7,7 @@ protocol TokenBarMenuPersistentActionDelegate: AnyObject {
 
 final class TokenBarMenu: NSMenu {
     weak var persistentActionDelegate: TokenBarMenuPersistentActionDelegate?
+    @MainActor private(set) lazy var entrance = MenuEntrance()
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard self.handlePersistentShortcut(event) else {
@@ -32,7 +34,7 @@ final class TokenBarMenu: NSMenu {
 }
 
 @MainActor
-final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting {
+final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting, TokenBarSkinRow {
     static let rowHeight: CGFloat = 26
 
     var onActivate: (() -> Void)?
@@ -42,6 +44,7 @@ final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting {
     private let titleField = NSTextField(labelWithString: "")
     private let shortcutField = NSTextField(labelWithString: "")
     private var isMenuHighlighted = false
+    private var skin = TokenBarSkinStyle.classic
 
     init(
         width: CGFloat,
@@ -85,7 +88,19 @@ final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var allowsVibrancy: Bool { true }
+    override var allowsVibrancy: Bool { self.skin.isClassic }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        self.tokenBarMenuAttachmentChanged()
+    }
+
+    func applySkin(_ skin: TokenBarSkinStyle) {
+        guard self.skin != skin else { return }
+        self.skin = skin
+        self.updateColors()
+        self.needsDisplay = true
+    }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: self.fixedWidth, height: Self.rowHeight)
@@ -114,12 +129,7 @@ final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard self.isMenuHighlighted else { return }
-        NSColor.selectedContentBackgroundColor.setFill()
-        NSBezierPath(
-            roundedRect: self.bounds.insetBy(dx: 5, dy: 1),
-            xRadius: 5,
-            yRadius: 5).fill()
+        self.skin.drawMenuBase(in: self.bounds, selected: self.isMenuHighlighted)
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -153,7 +163,12 @@ final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting {
     }
 
     private func updateColors() {
-        if self.isMenuHighlighted {
+        if !self.skin.isClassic {
+            let foreground = NSColor(self.isMenuHighlighted ? self.skin.onSelected : self.skin.primary)
+            self.iconView.contentTintColor = self.isMenuHighlighted ? foreground : NSColor(self.skin.accent)
+            self.titleField.textColor = foreground
+            self.shortcutField.textColor = self.isMenuHighlighted ? foreground : NSColor(self.skin.secondary)
+        } else if self.isMenuHighlighted {
             self.iconView.contentTintColor = .selectedMenuItemTextColor
             self.titleField.textColor = .selectedMenuItemTextColor
             self.shortcutField.textColor = .selectedMenuItemTextColor.withAlphaComponent(0.78)

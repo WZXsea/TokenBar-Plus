@@ -16,7 +16,9 @@ final class SettingsWindowController: NSWindowController {
         testResetAnimation: @escaping () -> Void = {},
         pricingStore: ModelPricingStore = .shared,
         priceQuoteService: (any ModelPriceQuoting)? = nil,
-        observedPricingModels: [ObservedPricingModel] = [])
+        observedPricingModels: [ObservedPricingModel] = [],
+        initialPage: SettingsPage = .general,
+        onReturnToApp: (() -> Void)? = nil)
     {
         self.loginItem = loginItem
         let hostingController = NSHostingController(
@@ -30,12 +32,19 @@ final class SettingsWindowController: NSWindowController {
                 testResetAnimation: testResetAnimation,
                 pricingStore: pricingStore,
                 priceQuoteService: priceQuoteService,
-                observedPricingModels: observedPricingModels))
+                observedPricingModels: observedPricingModels,
+                initialPage: initialPage,
+                onReturnToApp: onReturnToApp))
         let window = NSWindow(contentViewController: hostingController)
         window.title = "TokenBar 设置"
-        window.styleMask = [.titled, .closable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 480, height: 820))
+        window.animationBehavior = .none
+        window.contentMinSize = NSSize(width: 610, height: 426)
+        let screenFrame = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame
+        window.setContentSize(NSSize(
+            width: min(860, max(610, (screenFrame?.width ?? 900) - 36)),
+            height: min(650, max(426, (screenFrame?.height ?? 700) - 56))))
         window.center()
         super.init(window: window)
     }
@@ -46,12 +55,29 @@ final class SettingsWindowController: NSWindowController {
     }
 
     func show() {
+        guard let window = self.window else { return }
         self.loginItem.refresh()
-        if self.window?.isVisible != true {
-            self.window?.center()
+
+        let isOpening = !window.isVisible
+        let animate = isOpening && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if isOpening {
+            window.center()
+            window.alphaValue = animate ? 0 : 1
+        }
+        let restingFrame = window.frame
+        if animate {
+            window.setFrame(restingFrame.offsetBy(dx: 0, dy: -8), display: false)
         }
         self.showWindow(nil)
-        self.window?.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        if animate {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.19
+                window.animator().setFrame(restingFrame, display: true)
+                window.animator().alphaValue = 1
+            }
+        }
     }
 }

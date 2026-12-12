@@ -35,10 +35,13 @@ impl Logger {
     }
 }
 
-pub fn init() {
+pub fn init() -> bool {
+    let mut previously_launched = false;
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("com.wuruoye.tokenbar.windows/logs");
         if fs::create_dir_all(&dir).is_ok() {
+            previously_launched = fs::metadata(dir.join("runtime.log")).is_ok_and(|log| log.len() > 0)
+                || dir.join("runtime.log.1").is_file();
             let _ = LOGGER.set(Mutex::new(Logger {
                 path: dir.join("runtime.log"),
             }));
@@ -62,6 +65,7 @@ pub fn init() {
         json!({"version": env!("CARGO_PKG_VERSION"),
         "background": std::env::args().any(|arg| arg == "--background")}),
     );
+    previously_launched
 }
 
 pub fn record(event: &str, fields: Value) {

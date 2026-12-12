@@ -17,6 +17,7 @@ struct QuotaPaceGauge: View {
     let outline: QuotaGaugeOutline
     let entrance: Date?
 
+    @Environment(\.tokenBarSkin) private var skin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var completedEntrance: Date?
 
@@ -73,16 +74,24 @@ struct QuotaPaceGauge: View {
     }
 
     private func drawRings(in context: GraphicsContext, progress: Double) {
-        let track = Color.primary.opacity(0.10)
+        let outerWidth = self.skin.isClassic ? Self.outerWidth : self.skin.ringWidth
+        let innerWidth = outerWidth * Self.innerWidth / Self.outerWidth
+        let track = self.skin.isClassic ? Color.primary.opacity(0.10) : self.skin.track
+        let dash: [CGFloat] = self.skin.usesSegmentedMeter ? [3, 2.5] : []
+        if self.skin.chartStyle == .sonar {
+            for radius: CGFloat in [16, 36, 53] {
+                context.stroke(Self.circle(Self.center, radius: radius), with: .color(self.skin.grid), lineWidth: 0.9)
+            }
+        }
         if self.showsWeekly {
             context.stroke(Self.circle(Self.center, radius: Self.outerRadius), with: .color(track),
-                           lineWidth: Self.outerWidth)
+                           style: StrokeStyle(lineWidth: outerWidth, dash: dash))
             // Keep the measured total visible even before day-level observations are available.
             // Dated capsules start after the unsplit balance and keep their true angular lengths.
             if self.undatedPercent > 1e-9 {
                 let total = min(100, self.undatedPercent + self.segments.reduce(0) { $0 + $1.percent })
                 Self.strokeArc(in: context, radius: Self.outerRadius, start: 0, end: total * progress,
-                               color: .blue.opacity(0.78), width: 2.6)
+                               color: self.skin.weeklyQuotaColor.opacity(0.78), width: 2.6)
             }
             var start = self.undatedPercent
             for segment in self.segments where segment.percent.isFinite && segment.percent > 0 {
@@ -90,14 +99,14 @@ struct QuotaPaceGauge: View {
                 let startPosition = start * progress
                 let length = (end - start) * progress
                 switch QuotaGaugeCapsule(start: startPosition, length: length,
-                                         radius: Self.outerRadius, width: Self.outerWidth)
+                                         radius: Self.outerRadius, width: outerWidth)
                 {
                 case let .arc(start, end):
                     Self.strokeArc(in: context, radius: Self.outerRadius, start: start, end: end,
-                                   color: segment.color, width: Self.outerWidth)
+                                   color: segment.color, width: outerWidth)
                 case let .dot(position):
                     context.fill(Self.circle(Self.point(radius: Self.outerRadius, percent: position),
-                                             radius: Self.outerWidth / 2), with: .color(segment.color))
+                                             radius: outerWidth / 2), with: .color(segment.color))
                 case nil:
                     break
                 }
@@ -106,16 +115,17 @@ struct QuotaPaceGauge: View {
         }
 
         if let used = self.sessionUsedPercent, used.isFinite {
+            let color = self.skin.isClassic ? Self.sessionGreen : self.skin.sessionQuotaColor
             let length = min(100, max(0, used)) * progress
             let ring = Self.circle(Self.center, radius: Self.innerRadius)
-            context.stroke(ring, with: .color(track), lineWidth: Self.innerWidth)
-            switch QuotaGaugeSessionArc(length: length, radius: Self.innerRadius, width: Self.innerWidth) {
+            context.stroke(ring, with: .color(track), style: StrokeStyle(lineWidth: innerWidth, dash: dash))
+            switch QuotaGaugeSessionArc(length: length, radius: Self.innerRadius, width: innerWidth) {
             case .full:
-                context.stroke(ring, with: .color(Self.sessionGreen), lineWidth: Self.innerWidth)
+                context.stroke(ring, with: .color(color), lineWidth: innerWidth)
             case let .partial(end):
                 Self.strokeArc(in: context, radius: Self.innerRadius, start: QuotaGaugeSessionArc.start,
-                               end: end, color: Self.sessionGreen.opacity(min(1, length / 0.3)),
-                               width: Self.innerWidth)
+                               end: end, color: color.opacity(min(1, length / 0.3)),
+                               width: innerWidth)
             case nil:
                 break
             }
@@ -130,10 +140,10 @@ struct QuotaPaceGauge: View {
             anchor = Self.point(radius: radius, percent: pace)
             if self.pointer == .swallow {
                 Self.strokeArc(in: context, radius: radius - 1.8, start: max(0, pace - 7.5),
-                               end: min(99.98, pace - 2), color: Self.sky.opacity(0.6), width: 1.8,
+                               end: min(99.98, pace - 2), color: self.sky.opacity(0.6), width: 1.8,
                                minimumSweep: 0.02)
                 Self.strokeArc(in: context, radius: radius + 1.8, start: max(0, pace - 5),
-                               end: min(99.98, pace - 2), color: Self.paleSky.opacity(0.85), width: 1.4,
+                               end: min(99.98, pace - 2), color: self.paleSky.opacity(0.85), width: 1.4,
                                minimumSweep: 0.02)
             }
         } else {
@@ -145,11 +155,11 @@ struct QuotaPaceGauge: View {
         if frame.pulseOpacity > 0 {
             switch (self.pointer, self.mount) {
             case (.swallow, _):
-                Self.fillPulse(in: sticker, at: .zero, radius: 9, color: Self.sky, frame: frame)
+                Self.fillPulse(in: sticker, at: .zero, radius: 9, color: self.sky, frame: frame)
             case (.nib, .orbit):
-                Self.fillPulse(in: sticker, at: CGPoint(x: 0, y: -6), radius: 8, color: Self.mint, frame: frame)
+                Self.fillPulse(in: sticker, at: CGPoint(x: 0, y: -6), radius: 8, color: self.mint, frame: frame)
             case (.nib, .center):
-                Self.fillPulse(in: sticker, at: CGPoint(x: 0, y: -22), radius: 9, color: Self.mint, frame: frame)
+                Self.fillPulse(in: sticker, at: CGPoint(x: 0, y: -22), radius: 9, color: self.mint, frame: frame)
             }
         }
 
@@ -164,15 +174,15 @@ struct QuotaPaceGauge: View {
     private func drawOrbitSwallow(in context: GraphicsContext) {
         let shape = Self.polygon([(9, 0), (-6, -6.5), (-3, 0), (-6, 6.5)])
         Self.knockOut(shape, in: context, width: 2.4)
-        context.fill(Self.polygon([(9, 0), (-6, -6.5), (-3, 0)]), with: .color(Self.sky))
-        context.fill(Self.polygon([(9, 0), (-3, 0), (-6, 6.5)]), with: .color(Self.blue))
-        context.fill(Self.polygon([(5.5, -0.6), (-2.5, -4.2), (-1.2, -1.2)]), with: .color(Self.glint))
-        Self.stroke(shape, in: context, width: self.lineWidth)
+        context.fill(Self.polygon([(9, 0), (-6, -6.5), (-3, 0)]), with: .color(self.sky))
+        context.fill(Self.polygon([(9, 0), (-3, 0), (-6, 6.5)]), with: .color(self.blue))
+        context.fill(Self.polygon([(5.5, -0.6), (-2.5, -4.2), (-1.2, -1.2)]), with: .color(self.glint))
+        self.stroke(shape, in: context, width: self.lineWidth)
         let star = Self.polygon([
             (-9, -4.5), (-8.2, -2.2), (-6, -1.5), (-8.2, -0.8),
             (-9, 1.5), (-9.8, -0.8), (-12, -1.5), (-9.8, -2.2),
         ])
-        context.fill(star, with: .color(Self.yellow))
+        context.fill(star, with: .color(self.yellow))
     }
 
     private func drawCenterSwallow(in context: GraphicsContext) {
@@ -181,42 +191,42 @@ struct QuotaPaceGauge: View {
         bird.scaleBy(x: scale, y: scale)
         let shape = Self.polygon([(0, -22), (-7.5, -2), (0, -6.5), (7.5, -2)])
         Self.knockOut(shape, in: bird, width: 2.4)
-        bird.fill(Self.polygon([(0, -22), (-7.5, -2), (0, -6.5)]), with: .color(Self.sky))
-        bird.fill(Self.polygon([(0, -22), (0, -6.5), (7.5, -2)]), with: .color(Self.blue))
-        bird.fill(Self.polygon([(-0.6, -18), (-4.8, -5), (-1.4, -7.5)]), with: .color(Self.glint))
-        Self.stroke(shape, in: bird, width: self.lineWidth / scale)
+        bird.fill(Self.polygon([(0, -22), (-7.5, -2), (0, -6.5)]), with: .color(self.sky))
+        bird.fill(Self.polygon([(0, -22), (0, -6.5), (7.5, -2)]), with: .color(self.blue))
+        bird.fill(Self.polygon([(-0.6, -18), (-4.8, -5), (-1.4, -7.5)]), with: .color(self.glint))
+        self.stroke(shape, in: bird, width: self.lineWidth / scale)
         let pivot = Self.circle(.zero, radius: 2.2)
-        bird.fill(pivot, with: .color(Self.yellow))
-        Self.stroke(pivot, in: bird, width: self.lineWidth / scale)
+        bird.fill(pivot, with: .color(self.yellow))
+        self.stroke(pivot, in: bird, width: self.lineWidth / scale)
     }
 
     private func drawOrbitNib(in context: GraphicsContext) {
         let shape = Self.polygon([(0, 0.5), (-6, -9), (-4, -14.5), (4, -14.5), (6, -9)])
         Self.knockOut(shape, in: context, width: 2.5)
-        context.fill(Self.polygon([(0, 0.5), (-6, -9), (-4, -14.5), (0, -14.5)]), with: .color(Self.mint))
-        context.fill(Self.polygon([(0, 0.5), (0, -14.5), (4, -14.5), (6, -9)]), with: .color(Self.teal))
+        context.fill(Self.polygon([(0, 0.5), (-6, -9), (-4, -14.5), (0, -14.5)]), with: .color(self.mint))
+        context.fill(Self.polygon([(0, 0.5), (0, -14.5), (4, -14.5), (6, -9)]), with: .color(self.teal))
         let collar = Path(roundedRect: CGRect(x: -4.3, y: -16.5, width: 8.6, height: 3.2),
                           cornerRadius: 1.4)
-        context.fill(collar, with: .color(Self.cream))
-        Self.stroke(collar, in: context, width: self.lineWidth)
+        context.fill(collar, with: .color(self.cream))
+        self.stroke(collar, in: context, width: self.lineWidth)
         let outline = Self.polygon([(0, 0.5), (-6, -9), (-4, -13.3), (4, -13.3), (6, -9)])
-        Self.stroke(outline, in: context, width: self.lineWidth)
+        self.stroke(outline, in: context, width: self.lineWidth)
         self.drawNibDetails(in: context, slit: 0 ... 7.5, holeY: -8.2, holeRadius: 1.5, holeStroke: 0.75)
         let droplet = Self.circle(CGPoint(x: 0, y: 2.2), radius: 1.8)
-        context.fill(droplet, with: .color(Self.sky))
-        Self.stroke(droplet, in: context, width: 0.9)
+        context.fill(droplet, with: .color(self.sky))
+        self.stroke(droplet, in: context, width: 0.9)
     }
 
     private func drawCenterNib(in context: GraphicsContext) {
         let shape = Self.polygon([(0, -34), (-7, -16), (-4.5, -3), (4.5, -3), (7, -16)])
         Self.knockOut(shape, in: context, width: 2.5)
-        context.fill(Self.polygon([(0, -34), (-7, -16), (-4.5, -3), (0, -3)]), with: .color(Self.mint))
-        context.fill(Self.polygon([(0, -34), (0, -3), (4.5, -3), (7, -16)]), with: .color(Self.teal))
-        Self.stroke(shape, in: context, width: self.lineWidth)
+        context.fill(Self.polygon([(0, -34), (-7, -16), (-4.5, -3), (0, -3)]), with: .color(self.mint))
+        context.fill(Self.polygon([(0, -34), (0, -3), (4.5, -3), (7, -16)]), with: .color(self.teal))
+        self.stroke(shape, in: context, width: self.lineWidth)
         let collar = Path(roundedRect: CGRect(x: -5, y: -4, width: 10, height: 4.5),
                           cornerRadius: 1.8)
-        context.fill(collar, with: .color(Self.cream))
-        Self.stroke(collar, in: context, width: self.lineWidth)
+        context.fill(collar, with: .color(self.cream))
+        self.stroke(collar, in: context, width: self.lineWidth)
         self.drawNibDetails(in: context, slit: 18 ... 33, holeY: -17, holeRadius: 2, holeStroke: 0.8)
     }
 
@@ -227,10 +237,10 @@ struct QuotaPaceGauge: View {
             path.move(to: CGPoint(x: 0, y: -slit.lowerBound))
             path.addLine(to: CGPoint(x: 0, y: -slit.upperBound))
         }
-        Self.stroke(seam, in: context, width: self.lineWidth * 0.8)
+        self.stroke(seam, in: context, width: self.lineWidth * 0.8)
         let hole = Self.circle(CGPoint(x: 0, y: holeY), radius: holeRadius)
         Self.knockOut(hole, in: context)
-        Self.stroke(hole, in: context, width: self.lineWidth * holeStroke)
+        self.stroke(hole, in: context, width: self.lineWidth * holeStroke)
     }
 
     private static func fillPulse(in context: GraphicsContext, at center: CGPoint, radius: CGFloat,
@@ -269,8 +279,8 @@ struct QuotaPaceGauge: View {
                               width: radius * 2, height: radius * 2))
     }
 
-    private static func stroke(_ path: Path, in context: GraphicsContext, width: CGFloat) {
-        context.stroke(path, with: .color(.primary),
+    private func stroke(_ path: Path, in context: GraphicsContext, width: CGFloat) {
+        context.stroke(path, with: .color(self.skin.primary),
                        style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
     }
 
@@ -283,6 +293,15 @@ struct QuotaPaceGauge: View {
             eraser.stroke(path, with: .color(.black), style: StrokeStyle(lineWidth: width, lineJoin: .round))
         }
     }
+
+    private var sky: Color { self.skin.isClassic ? Self.sky : self.skin.accent }
+    private var paleSky: Color { self.skin.isClassic ? Self.paleSky : self.skin.accent.opacity(0.76) }
+    private var blue: Color { self.skin.isClassic ? Self.blue : self.skin.line }
+    private var glint: Color { self.skin.isClassic ? Self.glint : self.skin.onAccent.opacity(0.62) }
+    private var yellow: Color { self.skin.isClassic ? Self.yellow : self.skin.warning }
+    private var mint: Color { self.skin.isClassic ? Self.mint : self.skin.success }
+    private var teal: Color { self.skin.isClassic ? Self.teal : self.skin.cache }
+    private var cream: Color { self.skin.isClassic ? Self.cream : self.skin.badge }
 
     private static let sky = color(0x38BDF8)
     private static let paleSky = color(0xBAE6FD)

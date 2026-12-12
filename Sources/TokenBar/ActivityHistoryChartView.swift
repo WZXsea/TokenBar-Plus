@@ -3,19 +3,14 @@ import SwiftUI
 import TokenBarCore
 
 struct ActivitySummarySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 188
     let state: DashboardSourceState<ActivitySnapshot>
     let accentColor: Color
     let showsChevron: Bool
     var model: DashboardModel? = nil
     var platform: TokenPlatform? = nil
-    @State private var range: ActivityHistoryRange = {
-        #if DEBUG
-        return ProcessInfo.processInfo.environment["TOKENBAR_DEMO_HISTORY_RANGE"].flatMap(ActivityHistoryRange.init(rawValue:)) ?? .month
-        #else
-        return .month
-        #endif
-    }()
+    @Bindable var filters: DashboardFilters
     @State private var hoveredID: String? = {
         #if DEBUG
         return ProcessInfo.processInfo.environment["TOKENBAR_DEMO_HISTORY_HOVER"]
@@ -25,46 +20,40 @@ struct ActivitySummarySection: View {
     }()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hiddenModels: Set<String> = {
-        #if DEBUG
-        return Set((ProcessInfo.processInfo.environment["TOKENBAR_DEMO_HIDDEN_MODELS"] ?? "")
-            .split(separator: ",").map(String.init))
-        #else
-        return []
-        #endif
-    }()
-    @State private var selectedID: String?
-    private var focusedID: String? { self.hoveredID ?? self.selectedID }
+    private var focusedID: String? { self.hoveredID ?? self.filters.selectedID }
 
     private var historyState: DashboardSourceState<ActivitySnapshot>? { self.model?.history }
-    private var isExtendedReady: Bool { self.range != .year || self.historyState?.value != nil }
+    private var isExtendedReady: Bool { self.filters.range != .year || self.historyState?.value != nil }
     private var presentation: ActivityHistoryPresentation {
-        let days = self.range == .year ? self.model?.historyDays(for: self.platform) ?? self.state.value?.days ?? [] : self.state.value?.days ?? []
+        let days = self.filters.range == .year ? self.model?.historyDays(for: self.platform) ?? self.state.value?.days ?? [] : self.state.value?.days ?? []
         let zone = self.model?.historyTimeZone ?? self.state.value.flatMap { TimeZone(identifier: $0.timezone) } ?? TimeZone(secondsFromGMT: 0)!
-        return ActivityHistoryPresentation(days: days, range: self.range, now: self.state.value?.generatedAt ?? Date(), timeZone: zone)
+        return ActivityHistoryPresentation(days: days, range: self.filters.range, now: self.state.value?.generatedAt ?? Date(), timeZone: zone)
     }
 
     var body: some View {
         let source = self.presentation
-        let data = source.excludingModels(self.hiddenModels)
+        let data = source.excludingModels(self.filters.hiddenModels)
         let labeledDates = Set(self.axisIDs(data))
+        let models = source.modelTotals.map(\.model)
+        let colors = self.skin.modelSeriesColors(models, classicAccent: self.accentColor)
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
-                Text("使用记录").font(.system(size: 12, weight: .semibold))
-                Picker("时间范围", selection: Self.historySelection(self.$range, model: self.model)) {
-                    ForEach(ActivityHistoryRange.allCases) { range in Text(range.title).tag(range) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                Text("使用记录").font(self.skin.title(12)).skinSectionTitle()
+                DashboardSegmentedPicker(title: "时间范围", selection: Self.historySelection(self.$filters.range, model: self.model),
+                    choices: ActivityHistoryRange.allCases, label: \.title)
                 .frame(width: 92)
-                .controlSize(.mini)
-                .help(self.range.subtitle)
+                .help(self.filters.range.subtitle)
                 Spacer(minLength: 2)
+                Text(self.filters.range == .year ? "近 12 个月 · 本机" : self.filters.range.subtitle)
+                    .font(self.skin.body(8))
+                    .foregroundStyle(self.skin.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Text(self.isExtendedReady ? data.totalTokens.compactCount : "—")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
-                Text(self.hiddenModels.isDisjoint(with: Set(source.modelTotals.map(\.model))) ? "token" : "已选 token")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                if self.showsChevron { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary) }
+                    .font(self.skin.dashboardMetric(13)).monospacedDigit()
+                Text(self.filters.hiddenModels.isDisjoint(with: Set(source.modelTotals.map(\.model))) ? "token" : "已选 token")
+                    .font(self.skin.body(10)).foregroundStyle(self.skin.secondary)
+                if self.showsChevron { Image(systemName: "chevron.right").font(self.skin.body(8, weight: .semibold)).foregroundStyle(self.skin.tertiary) }
             }
             ZStack(alignment: .topLeading) {
                 Chart {
@@ -77,15 +66,21 @@ struct ActivitySummarySection: View {
                         }
                     }
                 }
-                .chartForegroundStyleScale(domain: source.modelTotals.map(\.model),
-                    range: source.modelTotals.map { self.modelColor($0.model) })
+                .chartForegroundStyleScale(domain: models, range: models.map { colors[$0] ?? self.skin.secondary })
                 .chartLegend(.hidden)
                 .chartXScale(domain: data.buckets.map(\.id))
                 .chartYScale(domain: 0 ... max(1, data.maximumTokens))
+                .chartPlotStyle { $0.dashboardPlot(self.skin) }
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
-                        AxisGridLine().foregroundStyle(.secondary.opacity(0.12))
-                        AxisValueLabel { if let count = value.as(Int64.self) { Text(count.compactCount).font(.system(size: 8)) } }
+                        AxisGridLine().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.12) : self.skin.grid)
+                        AxisValueLabel {
+                            if let count = value.as(Int64.self) {
+                                Text(count.compactCount)
+                                    .font(self.skin.dashboardMetric(8, weight: .regular, classicDesign: .default))
+                                    .foregroundStyle(self.skin.axis)
+                            }
+                        }
                     }
                 }
                 .chartXAxis {
@@ -93,8 +88,11 @@ struct ActivitySummarySection: View {
                     // Gate the label itself so all ranges retain only start, middle and end dates.
                     AxisMarks(values: data.buckets.map(\.id)) { value in
                         if let key = value.as(String.self), labeledDates.contains(key) {
-                            AxisValueLabel(anchor: self.axisAnchor(key, data: data)) {
-                                Text(self.axisLabel(key)).font(.system(size: 8)).fixedSize()
+                            AxisValueLabel {
+                                Text(self.axisLabel(key))
+                                    .font(self.skin.dashboardMetric(8, weight: .regular, classicDesign: .default))
+                                    .foregroundStyle(self.skin.axis)
+                                    .fixedSize()
                             }
                         }
                     }
@@ -108,7 +106,7 @@ struct ActivitySummarySection: View {
                                 let plot = geometry[frame]
                                 guard plot.contains(location),
                                       let key = proxy.value(atX: location.x - plot.minX, as: String.self) else { return }
-                                self.selectedID = self.selectedID == key ? nil : key
+                                self.filters.selectedID = self.filters.selectedID == key ? nil : key
                             }
                             .onContinuousHover { phase in
                             switch phase {
@@ -124,7 +122,7 @@ struct ActivitySummarySection: View {
                 }
                 .opacity(self.isExtendedReady ? 1 : 0.3)
                 if let bucket = data.buckets.first(where: { $0.id == self.focusedID }), self.isExtendedReady {
-                    self.bucketTooltip(bucket)
+                    self.bucketTooltip(bucket, colors: colors)
                         .padding(.leading, 31)
                         .padding(.trailing, 2)
                         .allowsHitTesting(false)
@@ -136,40 +134,27 @@ struct ActivitySummarySection: View {
                             Button("重新加载") { Task { await self.model?.loadHistoryIfNeeded() } }.buttonStyle(.plain)
                         }
                     }
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(self.skin.body(10)).foregroundStyle(self.skin.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if data.totalTokens == 0 {
                     Text(source.totalTokens > 0 ? "点击下方图例选择模型" : self.state.isRefreshing ? "正在加载…" : "暂无使用记录")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .font(self.skin.body(10)).foregroundStyle(self.skin.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if self.focusedID == nil {
-                    Text(self.range == .year ? "近 12 个月 · 本机" : self.range.subtitle).font(.system(size: 8)).foregroundStyle(.secondary).padding(.top, -2).allowsHitTesting(false)
                 }
             }
             .frame(height: 101)
             .help(self.focusedHelp(data))
-            .animation(self.reduceMotion ? nil : .easeInOut(duration: 0.4), value: self.hiddenModels)
-            self.modelLegend(source: source, visible: data)
+            .animation(self.reduceMotion ? nil : .easeInOut(duration: 0.4), value: self.filters.hiddenModels)
+            self.modelLegend(source: source, visible: data, colors: colors)
                 .frame(height: 40)
         }
         .padding(.horizontal, 16).padding(.vertical, 7)
-        .help("\(self.range.subtitle)；\(self.range == .year ? "每柱为一个月，仅本机记录，约每 5 分钟更新" : "每柱为一天")；按模型堆叠，点击图例隐藏或恢复模型，柱体和坐标轴同步调整。悬停查看可见模型用量、费用及全体轮数；图例左右滚动查看更多模型。")
-        .onChange(of: self.range) { self.hoveredID = nil; self.selectedID = nil }
-        .onChange(of: self.platform) {
-            self.hoveredID = nil
-            self.selectedID = nil
-            self.hiddenModels = []
+        .help("\(self.filters.range.subtitle)；\(self.filters.range == .year ? "每柱为一个月，仅本机记录，约每 5 分钟更新" : "每柱为一天")；按模型堆叠，点击图例隐藏或恢复模型，柱体和坐标轴同步调整。悬停查看可见模型用量、费用及全体轮数；图例左右滚动查看更多模型。")
+        .onChange(of: self.filters.range) { self.hoveredID = nil }
+        .onChange(of: self.platform) { self.hoveredID = nil }
+        .task(id: "\(self.filters.range.rawValue)-\(self.model?.historyRevision ?? 0)-\(self.platform?.rawValue ?? "all")-\((self.state.value?.generatedAtMs ?? 0) / 300_000)") {
+            if self.filters.range == .year { await self.model?.loadHistoryIfNeeded() }
         }
-        .task(id: "\(self.range.rawValue)-\(self.model?.historyRevision ?? 0)-\(self.platform?.rawValue ?? "all")-\((self.state.value?.generatedAtMs ?? 0) / 300_000)") {
-            if self.range == .year { await self.model?.loadHistoryIfNeeded() }
-        }
-    }
-
-    private func modelColor(_ model: String) -> Color {
-        model == "未分类" ? .secondary : SpeedTrendChartView.modelColor(model: model, accentColor: self.accentColor)
     }
 
     private func percentage(_ tokens: Int64, total: Int64) -> String {
@@ -178,7 +163,8 @@ struct ActivitySummarySection: View {
         return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), fraction)
     }
 
-    private func modelLegend(source: ActivityHistoryPresentation, visible: ActivityHistoryPresentation) -> some View {
+    private func modelLegend(source: ActivityHistoryPresentation, visible: ActivityHistoryPresentation,
+                             colors: [String: Color]) -> some View {
         let focus = visible.buckets.first { $0.id == self.focusedID }
         let usages = focus?.models ?? visible.modelTotals
         let total = focus?.tokens ?? visible.totalTokens
@@ -187,25 +173,27 @@ struct ActivitySummarySection: View {
                 LazyHGrid(rows: [GridItem(.fixed(14), spacing: 2), GridItem(.fixed(14), spacing: 2)], alignment: .top, spacing: 10) {
                     ForEach(source.modelTotals) { model in
                         let usage = usages.first { $0.model == model.model }
-                        let hidden = self.hiddenModels.contains(model.model)
+                        let hidden = self.filters.hiddenModels.contains(model.model)
                         Button {
-                            if hidden { self.hiddenModels.remove(model.model) }
-                            else { self.hiddenModels.insert(model.model) }
+                            if hidden { self.filters.hiddenModels.remove(model.model) }
+                            else { self.filters.hiddenModels.insert(model.model) }
                         } label: {
                             HStack(spacing: 4) {
-                                RoundedRectangle(cornerRadius: 1).fill(self.modelColor(model.model)).frame(width: 3, height: 12)
+                                RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 1)
+                                    .fill(colors[model.model] ?? self.skin.secondary).frame(width: 3, height: 12)
                                 Text(model.model).lineLimit(1).truncationMode(.middle).strikethrough(hidden)
                                 Spacer(minLength: 2)
                                 Text(hidden ? "已隐藏" : self.percentage(usage?.tokens ?? 0, total: total)).monospacedDigit()
-                                    .foregroundStyle(.secondary)
+                                    .font(hidden ? self.skin.body(8.5) : self.skin.dashboardMetric(8.5, weight: .regular, classicDesign: .default))
+                                    .foregroundStyle(self.skin.secondary)
                             }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .opacity(hidden ? 0.4 : 1)
-                        .font(.system(size: 8.5))
+                        .font(self.skin.body(8.5))
                         .frame(width: max(1, (geometry.size.width - 10) / 2), alignment: .leading)
-                        .help(hidden ? "点击恢复 \(model.model)" : "点击隐藏 \(model.model)\n\(focus?.id ?? self.range.subtitle) · \((usage?.tokens ?? 0).compactCount) token · \((usage?.costUsd ?? 0).usdText) · 可见模型占比 \(self.percentage(usage?.tokens ?? 0, total: total))")
+                        .help(hidden ? "点击恢复 \(model.model)" : "点击隐藏 \(model.model)\n\(focus?.id ?? self.filters.range.subtitle) · \((usage?.tokens ?? 0).compactCount) token · \((usage?.costUsd ?? 0).usdText) · 可见模型占比 \(self.percentage(usage?.tokens ?? 0, total: total))")
                         .accessibilityLabel("\(model.model)，\(hidden ? "已隐藏，点击恢复" : "显示中，点击隐藏")")
                         .accessibilityAddTraits(hidden ? [] : .isSelected)
                     }
@@ -214,29 +202,31 @@ struct ActivitySummarySection: View {
             }
         }
         .opacity(self.isExtendedReady ? 1 : 0.3)
-        .help("\(focus?.id ?? self.range.subtitle)的可见模型 Token 占比；点击图例隐藏或恢复模型，点击柱体可固定日期，再次点击恢复。左右滚动查看更多模型，悬停查看 Token 和费用。")
+        .help("\(focus?.id ?? self.filters.range.subtitle)的可见模型 Token 占比；点击图例隐藏或恢复模型，点击柱体可固定日期，再次点击恢复。左右滚动查看更多模型，悬停查看 Token 和费用。")
     }
 
-    private func bucketTooltip(_ bucket: ActivityHistoryBucket) -> some View {
+    private func bucketTooltip(_ bucket: ActivityHistoryBucket, colors: [String: Color]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(bucket.id) · \(bucket.tokens.compactCount) token · \(bucket.costUsd.usdText) · 全体 \(bucket.requestCount) 轮")
-                .font(.system(size: 9, weight: .medium)).lineLimit(1).minimumScaleFactor(0.75)
+                .font(self.skin.body(9, weight: .medium)).lineLimit(1).minimumScaleFactor(0.75)
             ForEach(bucket.models.sorted { $0.tokens > $1.tokens }.prefix(3)) { usage in
                 HStack(spacing: 4) {
-                    Circle().fill(self.modelColor(usage.model)).frame(width: 4, height: 4)
+                    RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 2)
+                        .fill(colors[usage.model] ?? self.skin.secondary).frame(width: 4, height: 4)
                     Text(usage.model).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 2)
                     Text("\(usage.tokens.compactCount) · \(usage.costUsd.usdText) · \(self.percentage(usage.tokens, total: bucket.tokens))")
+                        .font(self.skin.dashboardMetric(8, weight: .regular, classicDesign: .default))
                         .monospacedDigit().fixedSize()
                 }
-                .font(.system(size: 8))
+                .font(self.skin.body(8))
             }
             if bucket.models.count > 3 {
-                Text("另 \(bucket.models.count - 3) 个模型 · 下方图例查看").font(.system(size: 8)).foregroundStyle(.secondary)
+                Text("另 \(bucket.models.count - 3) 个模型 · 下方图例查看").font(self.skin.body(8)).foregroundStyle(self.skin.secondary)
             }
         }
         .padding(.horizontal, 5).padding(.vertical, 4)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
+        .dashboardPopup(self.skin, radius: 4)
     }
 
     private func focusedHelp(_ data: ActivityHistoryPresentation) -> String {
@@ -266,16 +256,12 @@ struct ActivitySummarySection: View {
             })
     }
 
-    private func axisAnchor(_ key: String?, data: ActivityHistoryPresentation) -> UnitPoint {
-        key == data.buckets.first?.id ? .topLeading : key == data.buckets.last?.id ? .topTrailing : .top
-    }
-
     private func axisIDs(_ data: ActivityHistoryPresentation) -> [String] {
         guard !data.buckets.isEmpty else { return [] }
         let last = data.buckets.count - 1
         return Array(Set([0, last / 2, last])).sorted().map { data.buckets[$0].id }
     }
     private func axisLabel(_ key: String) -> String {
-        self.range == .year ? String(key.dropFirst(2)).replacingOccurrences(of: "-", with: "/") : key.shortDateLabel
+        self.filters.range == .year ? String(key.dropFirst(2)).replacingOccurrences(of: "-", with: "/") : key.shortDateLabel
     }
 }

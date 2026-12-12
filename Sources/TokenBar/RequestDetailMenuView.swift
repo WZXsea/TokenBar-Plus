@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class RequestDetailMenuView: NSView {
@@ -8,6 +9,7 @@ final class RequestDetailMenuView: NSView {
     private let fixedSize: NSSize
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
+    private let footerRule = NSView()
     private let retryButton = NSButton(title: "重新读取", target: nil, action: nil)
     private let attachmentsButton = NSButton(title: "展开附件信息", target: nil, action: nil)
     var onRetry: (() -> Void)? {
@@ -18,6 +20,8 @@ final class RequestDetailMenuView: NSView {
     private var output: String?
     private var phase: Phase = .loaded
     private var attachmentsExpanded = false
+    private var skin = TokenBarSkinStyle.classic
+    private lazy var defaultSelectionAttributes = self.textView.selectedTextAttributes
 
     private enum Phase { case loading, loaded, failed }
 
@@ -60,6 +64,10 @@ final class RequestDetailMenuView: NSView {
 
         self.scrollView.documentView = self.textView
         self.addSubview(self.scrollView)
+        self.footerRule.wantsLayer = true
+        self.footerRule.isHidden = true
+        self.footerRule.autoresizingMask = [.width]
+        self.addSubview(self.footerRule)
         for button in [self.retryButton, self.attachmentsButton] {
             button.bezelStyle = .inline
             button.font = NSFont.systemFont(ofSize: 11)
@@ -79,10 +87,35 @@ final class RequestDetailMenuView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var allowsVibrancy: Bool { true }
+    override var allowsVibrancy: Bool { self.skin.isClassic }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        self.skin.drawMenuBase(in: self.bounds)
+    }
 
     override var intrinsicContentSize: NSSize {
         self.fixedSize
+    }
+
+    func applySkin(_ skin: TokenBarSkinStyle) {
+        if self.skin != skin { self.needsDisplay = true }
+        let didChange = self.skin.id != skin.id || self.skin.isDark != skin.isDark
+        self.skin = skin
+        guard didChange else { return }
+
+        let defaultSelection = self.defaultSelectionAttributes
+        self.appearance = skin.isClassic ? nil : NSAppearance(named: skin.isDark ? .darkAqua : .aqua)
+        self.textView.selectedTextAttributes = skin.isClassic ? defaultSelection : [
+            .backgroundColor: NSColor(skin.selected),
+            .foregroundColor: NSColor(skin.onSelected),
+        ]
+        self.footerRule.layer?.backgroundColor = skin.isClassic ? nil : NSColor(skin.divider).cgColor
+        if self.textView.string.isEmpty {
+            self.updateControls()
+        } else {
+            self.renderContent(preservingPosition: true)
+        }
     }
 
     func showLoading(promptPreview: String?, outputPreview: String?) {
@@ -107,7 +140,10 @@ final class RequestDetailMenuView: NSView {
         self.renderContent()
     }
 
-    private func renderContent() {
+    private func renderContent(preservingPosition: Bool = false) {
+        let clipView = self.scrollView.contentView
+        let scrollOrigin = clipView.bounds.origin
+        let selection = self.textView.selectedRanges
         let content = NSMutableAttributedString()
         if let status {
             content.append(self.attributedStatus(status))
@@ -130,9 +166,15 @@ final class RequestDetailMenuView: NSView {
         }
         content.append(self.attributedSection(title: "输出", content: self.output, placeholder: outputPlaceholder))
         self.textView.textStorage?.setAttributedString(content)
-        self.textView.scrollToBeginningOfDocument(nil)
         self.setAccessibilityHelp(self.status ?? "本次请求的已记录提示词与输出")
         self.updateControls()
+        if preservingPosition {
+            self.textView.selectedRanges = selection
+            clipView.scroll(to: scrollOrigin)
+            self.scrollView.reflectScrolledClipView(clipView)
+        } else {
+            self.textView.scrollToBeginningOfDocument(nil)
+        }
     }
 
     // Only recognize the attachment wrapper inserted by Codex. Ordinary Markdown
@@ -151,13 +193,27 @@ final class RequestDetailMenuView: NSView {
     private func updateControls() {
         self.retryButton.isHidden = self.onRetry == nil || self.phase == .loading
         self.attachmentsButton.isHidden = Self.mainRequest(in: self.prompt) == nil
-        self.attachmentsButton.title = self.attachmentsExpanded ? "收起附件信息" : "展开附件信息"
+        self.setControlTitle("重新读取", for: self.retryButton)
+        self.setControlTitle(self.attachmentsExpanded ? "收起附件信息" : "展开附件信息", for: self.attachmentsButton)
         let hasControls = !self.retryButton.isHidden || !self.attachmentsButton.isHidden
         let footerHeight: CGFloat = hasControls ? 34 : 0
         self.scrollView.frame = NSRect(x: 0, y: footerHeight, width: self.bounds.width, height: self.bounds.height - footerHeight)
+        self.footerRule.isHidden = self.skin.isClassic || !hasControls
+        self.footerRule.frame = NSRect(x: 16, y: footerHeight - 1, width: self.bounds.width - 32, height: 1)
         self.retryButton.frame = NSRect(x: self.bounds.width - 100, y: 7, width: 84, height: 22)
         self.retryButton.autoresizingMask = [.minXMargin]
         self.attachmentsButton.frame = NSRect(x: 16, y: 7, width: 110, height: 22)
+    }
+
+    private func setControlTitle(_ title: String, for button: NSButton) {
+        if self.skin.isClassic {
+            button.title = title
+        } else {
+            button.attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: self.font(11, weight: .medium),
+                .foregroundColor: NSColor(self.skin.accent),
+            ])
+        }
     }
 
     @objc private func retry() { self.onRetry?() }
@@ -171,8 +227,9 @@ final class RequestDetailMenuView: NSView {
         NSAttributedString(
             string: status,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: self.font(11),
+                .foregroundColor: self.skin.isClassic ? NSColor.secondaryLabelColor
+                    : NSColor(self.phase == .failed ? self.skin.warning : self.skin.secondary),
             ])
     }
 
@@ -180,8 +237,8 @@ final class RequestDetailMenuView: NSView {
         let result = NSMutableAttributedString(
             string: title,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: self.font(10.5, weight: .semibold, heading: true),
+                .foregroundColor: self.skin.isClassic ? NSColor.secondaryLabelColor : NSColor(self.skin.accent),
                 .kern: 0.5,
             ])
         result.append(NSAttributedString(string: "\n"))
@@ -191,9 +248,27 @@ final class RequestDetailMenuView: NSView {
         result.append(NSAttributedString(
             string: body,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-                .foregroundColor: isPlaceholder ? NSColor.tertiaryLabelColor : NSColor.labelColor,
+                .font: self.font(12),
+                .foregroundColor: self.skin.isClassic
+                    ? (isPlaceholder ? NSColor.tertiaryLabelColor : NSColor.labelColor)
+                    : NSColor(isPlaceholder ? self.skin.secondary : self.skin.primary),
             ]))
         return result
+    }
+
+    private func font(_ size: CGFloat, weight: NSFont.Weight = .regular, heading: Bool = false) -> NSFont {
+        switch self.skin.typeface {
+        case "mono":
+            return .monospacedSystemFont(ofSize: size, weight: weight)
+        case "poster" where heading:
+            return .systemFont(ofSize: size, weight: .heavy)
+        case "song" where heading:
+            return NSFont(name: "STSongti-SC-Bold", size: size + 0.5) ?? .systemFont(ofSize: size, weight: weight)
+        case "serif" where heading:
+            let base = NSFont.systemFont(ofSize: size, weight: weight)
+            return base.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+        default:
+            return .systemFont(ofSize: size, weight: weight)
+        }
     }
 }

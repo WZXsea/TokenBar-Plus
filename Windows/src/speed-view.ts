@@ -1,6 +1,6 @@
 import { el, svg } from "./dom";
 import { formatFirstTokenTime, type Platform, type SpeedPoint, type SpeedReport, type SpeedScope } from "./model";
-import { modelColor, speedChartScale, speedIdleAfterMs, speedPath, speedSelection, speedTone, speedValue } from "./speed";
+import { speedChartScale, speedIdleAfterMs, speedPath, speedSelection, speedSeriesColors, speedSteps, speedTone, speedValue } from "./speed";
 
 const scopes = [["main", "主智能体"], ["subagents", "子智能体"], ["all", "全部"]] as const;
 const width = 360, height = 76;
@@ -75,6 +75,7 @@ export function createSpeedPanel() {
   let overflow = new Set<number>();
   let geometryKey = "";
   let modelKey = "";
+  let colors = speedSeriesColors([]);
   let axisTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   let pointTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "UTC", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
   let timeZone = "UTC";
@@ -106,7 +107,7 @@ export function createSpeedPanel() {
     cursor.setAttribute("x2", String(x));
     cursorDot.setAttribute("cx", String(x));
     cursorDot.setAttribute("cy", String(y));
-    cursorDot.setAttribute("fill", modelColor(point.model));
+    cursorDot.setAttribute("fill", colors.get(point.model) ?? "var(--accent)");
     const label = [overflow.has(index) ? "↑ " : "", point.isSubagent ? "子" : "主", " · ", point.model || "模型未记录",
       " · ", speedValue(point.tokensPerSecond, false), " tok/s · ", pointTime.format(point.endedAtMs)].join("");
     readout.textContent = label;
@@ -177,18 +178,19 @@ export function createSpeedPanel() {
       groups.set(row.point.model, group);
     }
     for (const [name, group] of groups) {
-      const color = modelColor(name);
+      const color = colors.get(name) ?? "var(--accent)";
       const first = group[0], end = group[group.length - 1];
       if (group.length > 1) {
         const path = speedPath(group);
         geometry.append(svg("path", { d: path + " L" + end.x + " " + plot.bottom + " L" + first.x + " " + plot.bottom + " Z", fill: color, class: "speed-area" }),
-          svg("path", { d: path, stroke: color, class: "speed-line" }));
+          svg("path", { d: path, stroke: color, class: "speed-line" }),
+          svg("path", { d: speedSteps(group), stroke: color, class: "speed-line speed-steps" }));
       }
       if (end.point.tokensPerSecond <= scale.maximum) geometry.append(svg("circle", { cx: end.x, cy: end.y, r: 2.2, fill: color }));
     }
     for (const index of overflow) {
       const { x, y, point } = plotted[index];
-      geometry.append(svg("path", { d: "M" + x + " " + (y - 4) + " l3 5 h-6 z", fill: modelColor(point.model) }));
+      geometry.append(svg("path", { d: "M" + x + " " + (y - 4) + " l3 5 h-6 z", fill: colors.get(point.model) ?? "var(--accent)" }));
     }
     if (points.length) chart.setAttribute("tabindex", "0");
     else chart.removeAttribute("tabindex");
@@ -201,16 +203,17 @@ export function createSpeedPanel() {
     model = selection.selectedModel;
     const models = JSON.stringify(selection.models);
     if (modelKey !== models) {
+      colors = speedSeriesColors(selection.models);
       const old = new Map(Array.from(filters.querySelectorAll("button")).map(control => [control.dataset.model, control]));
       const all = old.get(undefined) ?? pill("全部模型", () => selectModel(null));
       const expected = [all, ...selection.models.map(name => {
-        const existing = old.get(name);
-        if (existing) return existing;
-        const control = pill(name || "模型未记录", () => selectModel(name));
-        control.dataset.model = name;
-        const dot = el("i");
-        dot.style.backgroundColor = modelColor(name);
-        control.prepend(dot);
+        const control = old.get(name) ?? pill(name || "模型未记录", () => selectModel(name));
+        const dot = control.querySelector("i") ?? el("i");
+        if (dot.parentElement !== control) {
+          control.dataset.model = name;
+          control.prepend(dot);
+        }
+        dot.style.backgroundColor = colors.get(name) ?? "var(--accent)";
         return control;
       })];
       Array.from(filters.children).forEach(control => { if (!expected.includes(control as HTMLButtonElement)) control.remove(); });
@@ -238,7 +241,7 @@ export function createSpeedPanel() {
     today.textContent = metricRate(report?.todayTokensPerSecond);
     average.textContent = metricRate(selection.average);
     firstToken.textContent = formatFirstTokenTime(latest?.timeToFirstTokenMs);
-    const next = timeZone + JSON.stringify(selection.points);
+    const next = timeZone + models + JSON.stringify(selection.points);
     if (next !== geometryKey) {
       drawGeometry(selection.points);
       geometryKey = next;

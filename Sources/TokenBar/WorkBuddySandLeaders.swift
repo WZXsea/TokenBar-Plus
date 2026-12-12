@@ -9,6 +9,7 @@ struct WorkBuddySandLeaders: View {
     let menuOpenedAt: Date?
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.tokenBarSkin) private var skin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var began: Date?
 
@@ -38,6 +39,7 @@ struct WorkBuddySandLeaders: View {
 
     private func lines(elapsed: Double) -> some View {
         let light = self.scheme == .light
+        let edgeOpacity = self.skin.isClassic ? 0.35 : 0.57
         let progress = elapsed / Self.lineDuration
         let lowerProgress = self.anchors.upper == nil ? progress : progress - 1
         return Canvas { context, size in
@@ -62,7 +64,7 @@ struct WorkBuddySandLeaders: View {
                 let r = anchor.radius * scale
                 let marker = Path(ellipseIn: CGRect(x: start.x - r, y: start.y - r, width: 2*r, height: 2*r))
                 if light {
-                    let edge = GraphicsContext.Shading.color(.black.opacity(0.35))
+                    let edge = GraphicsContext.Shading.color(.black.opacity(edgeOpacity))
                     context.stroke(path, with: edge, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                     context.stroke(marker, with: edge, lineWidth: 0.9)
                 }

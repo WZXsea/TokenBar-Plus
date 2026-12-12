@@ -3,6 +3,7 @@ import SwiftUI
 import TokenBarCore
 
 struct ActivityDetailView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredWidth: CGFloat = 580
     static let preferredHeight: CGFloat = 540
 
@@ -72,7 +73,7 @@ struct ActivityDetailView: View {
                     performanceText: totals.menuPerformanceText,
                     accentColor: self.accentColor)
             }
-            Divider()
+            DashboardSeparator()
             if let day = self.selectedDay {
                 self.dayDetail(day)
             } else {
@@ -98,18 +99,19 @@ struct ActivityDetailView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             Text("使用记录详情")
-                .font(.system(size: 14, weight: .semibold))
+                .font(self.skin.title(14))
+                .skinSectionTitle()
             Text("30 天")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10.5))
+                .foregroundStyle(self.skin.secondary)
             Spacer()
             if let totals = self.rangeTotals {
                 Text(totals.tokens.total.compactCount)
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(14))
                     .monospacedDigit()
                 Text("token")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
             }
         }
     }
@@ -117,6 +119,7 @@ struct ActivityDetailView: View {
     private var chart: some View {
         let maximum = max(1, self.days.map(\.tokens.total).max() ?? 0)
         let ticks = self.axisTickIndices
+        let color = self.skin.isClassic ? self.accentColor : self.skin.line
 
         return Chart {
             ForEach(Array(self.days.enumerated()), id: \.element.id) { index, day in
@@ -125,27 +128,29 @@ struct ActivityDetailView: View {
                     y: .value("token", day.tokens.total))
                     .foregroundStyle(
                         day.id == self.selectedDay?.id
-                            ? self.accentColor
-                            : self.accentColor.opacity(0.38))
-                    .cornerRadius(2)
+                            ? color
+                            : color.opacity(self.skin.isClassic ? 0.38 : 0.59))
+                    .cornerRadius(self.skin.isClassic ? 2 : self.skin.barRadius)
             }
 
             if let selectedIndex = self.selectedIndex {
                 RuleMark(x: .value("选中日期", Double(selectedIndex)))
-                    .foregroundStyle(self.accentColor.opacity(0.5))
+                    .foregroundStyle(color.opacity(0.5))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 2]))
             }
         }
+        .chartPlotStyle { $0.dashboardPlot(self.skin) }
         .chartXAxis {
             AxisMarks(values: ticks) { value in
-                AxisGridLine().foregroundStyle(Color.secondary.opacity(0.12))
-                AxisTick().foregroundStyle(Color.secondary.opacity(0.3))
+                AxisGridLine().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.12) : self.skin.grid)
+                AxisTick().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.3) : self.skin.axis.opacity(0.5))
                 AxisValueLabel {
                     if let rawIndex = value.as(Double.self) {
                         let index = Int(rawIndex.rounded())
                         if self.days.indices.contains(index) {
                             Text(self.days[index].date.shortDateLabel)
-                                .font(.system(size: 9.5))
+                                .font(self.skin.dashboardMetric(9.5, weight: .regular, classicDesign: .default))
+                                .foregroundStyle(self.skin.axis)
                                 .offset(x: index == self.days.count - 1 ? -14 : 0)
                         }
                     }
@@ -154,11 +159,12 @@ struct ActivityDetailView: View {
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine().foregroundStyle(Color.secondary.opacity(0.12))
+                AxisGridLine().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.12) : self.skin.grid)
                 AxisValueLabel {
                     if let tokens = value.as(Int64.self) {
                         Text(tokens.compactCount)
-                            .font(.system(size: 9.5))
+                            .font(self.skin.dashboardMetric(9.5, weight: .regular, classicDesign: .default))
+                            .foregroundStyle(self.skin.axis)
                     }
                 }
             }
@@ -198,7 +204,7 @@ struct ActivityDetailView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(day.date)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(self.skin.title(13))
                     Text(
                         [
                             "\(day.sessionCount) 个会话",
@@ -208,18 +214,18 @@ struct ActivityDetailView: View {
                         ]
                         .compactMap(\.self)
                         .joined(separator: " · "))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5))
+                        .foregroundStyle(self.skin.secondary)
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(day.tokens.total.compactCount)
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .font(self.skin.dashboardMetric(13))
                             .monospacedDigit()
                         Text(day.costUsd.costText(tokenTotal: day.tokens.total))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                            .font(self.skin.dashboardMetric(11, classicDesign: .monospaced))
+                            .foregroundStyle(self.skin.cost)
                     }
                     if let weeklyQuotaUsage {
                         WeeklyQuotaUsageLabel(
@@ -231,13 +237,13 @@ struct ActivityDetailView: View {
             }
 
             Text("模型")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10.5, weight: .semibold))
+                .foregroundStyle(self.skin.secondary)
 
             if day.models.isEmpty {
                 Text("刷新使用记录后可载入模型明细。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(11))
+                    .foregroundStyle(self.skin.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 6)
             } else if day.models.count <= 3 {
@@ -278,6 +284,7 @@ struct ActivityDetailView: View {
 }
 
 private struct ActivityModelRow: View {
+    @Environment(\.tokenBarSkin) private var skin
     let usage: DailyModelSummary
     let maximumTokens: Int64
     let accentColor: Color
@@ -287,41 +294,43 @@ private struct ActivityModelRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(self.usage.model)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(self.skin.body(11.5, weight: .medium))
                         .lineLimit(1)
                     Text(
                         "\(self.usage.provider) · \(self.usage.requestCount) 轮次 · "
                             + "\(self.usage.sessionCount) 个会话")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(9.5))
+                        .foregroundStyle(self.skin.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Text(self.usage.tokens.total.compactCount)
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(10.5))
                     .monospacedDigit()
                 Text("缓存 \(self.usage.tokens.cachePercentageText)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.dashboardMetric(10, weight: .regular, classicDesign: .monospaced))
+                    .foregroundStyle(self.skin.secondary)
                 Text(self.usage.costUsd.costText(tokenTotal: self.usage.tokens.total))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                    .font(self.skin.dashboardMetric(10.5, classicDesign: .monospaced))
+                    .foregroundStyle(self.skin.cost)
             }
 
             GeometryReader { proxy in
-                Capsule()
-                    .fill(Color.secondary.opacity(0.1))
+                let shape = RoundedRectangle(cornerRadius: self.skin.isClassic ? 1.5 : self.skin.barRadius)
+                shape
+                    .fill(self.skin.isClassic ? Color.secondary.opacity(0.1) : self.skin.track)
                     .overlay(alignment: .leading) {
-                        Capsule()
-                            .fill(self.accentColor.opacity(0.72))
+                        shape
+                            .fill((self.skin.isClassic ? self.accentColor : self.skin.accent).opacity(0.72))
                             .frame(width: proxy.size.width * self.fraction)
                     }
+                    .dashboardMeter(self.skin)
             }
             .frame(height: 3)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+        .dashboardInset(self.skin, radius: 6)
     }
 
     private var fraction: CGFloat {

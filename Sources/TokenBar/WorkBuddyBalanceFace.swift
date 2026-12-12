@@ -45,7 +45,7 @@ struct WorkBuddySandSource: Equatable {
 
         var amounts: [String: Double] = [:]
         for group in credits.groups where group.remaining > 0 {
-            let name = Self.sourceName(group.name.trimmingCharacters(in: .whitespacesAndNewlines))
+            let name = Self.sourceName(group.name)
             if !name.isEmpty, name != Self.unclassified {
                 amounts[name, default: 0] += group.remaining
             }
@@ -65,14 +65,15 @@ struct WorkBuddySandSource: Equatable {
         }
     }
 
-    private static func sourceName(_ name: String) -> String {
-        switch name {
+    static func sourceName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return switch trimmed {
         case "plan_base": Self.plan
         case "plan_bonus": Self.planBonus
         case "benefit": Self.benefit
         case "addon": Self.purchase
         case "model_exclusive": Self.model
-        default: name
+        default: trimmed
         }
     }
 
@@ -97,17 +98,46 @@ struct WorkBuddyNumberText: View {
     let size: CGFloat
     var weight: Font.Weight = .regular
     var design: Font.Design = .default
+    @Environment(\.tokenBarSkin) private var skin
 
     var body: some View {
         var number = AttributedString(self.value)
         if let separator = number.range(of: Locale.autoupdatingCurrent.decimalSeparator ?? ".") {
             let digits = number.characters[separator.upperBound...].prefix(while: \.isWholeNumber)
             if !digits.isEmpty {
-                number[separator.lowerBound..<digits.endIndex].font = .system(
-                    size: max(8, self.size * 0.68), weight: self.weight, design: self.design).monospacedDigit()
+                number[separator.lowerBound..<digits.endIndex].font = self.numberFont(max(8, self.size * 0.68))
             }
         }
-        return Text(number).font(.system(size: self.size, weight: self.weight, design: self.design).monospacedDigit())
+        return Text(number).font(self.numberFont(self.size))
+    }
+
+    private func numberFont(_ size: CGFloat) -> Font {
+        let font = self.skin.isClassic
+            ? Font.system(size: size, weight: self.weight, design: self.design)
+            : self.skin.metric(size, weight: self.weight)
+        return font.monospacedDigit()
+    }
+}
+
+struct WorkBuddySandSwatch: View {
+    let color: Color
+    @Environment(\.tokenBarSkin) private var skin
+
+    var body: some View {
+        Group {
+            if self.skin.usesSquareLegend {
+                Rectangle().fill(self.color)
+                    .overlay(Rectangle().strokeBorder(self.skin.primary.opacity(0.45), lineWidth: 0.5))
+            } else {
+                Circle().fill(self.color)
+                    .overlay {
+                        if !self.skin.isClassic {
+                            Circle().strokeBorder(self.skin.primary.opacity(0.45), lineWidth: 0.5)
+                        }
+                    }
+            }
+        }
+        .frame(width: 5, height: 5)
     }
 }
 
@@ -145,6 +175,7 @@ private struct WorkBuddyBalanceInk: View, Animatable {
     let balance: Double
     let sources: [WorkBuddySandSource]
     let isStale: Bool
+    @Environment(\.tokenBarSkin) private var skin
     nonisolated var position: Double
 
     nonisolated var animatableData: Double {
@@ -180,11 +211,12 @@ private struct WorkBuddyBalanceInk: View, Animatable {
     private var total: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text(self.isStale ? "上次采样余额" : "可用余额")
-                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                .font(self.skin.body(11)).foregroundStyle(self.labelColor).fixedSize()
             Spacer(minLength: 2)
             WorkBuddyNumberText(value: Self.amountText(self.balance), size: 23, weight: .medium)
+                .foregroundStyle(self.skin.isClassic ? Color.primary : self.skin.accent)
                 .lineLimit(1).minimumScaleFactor(0.65)
-            Text("积分").font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize()
+            Text("积分").font(self.skin.body(10.5)).foregroundStyle(self.labelColor).fixedSize()
         }
     }
 
@@ -196,10 +228,10 @@ private struct WorkBuddyBalanceInk: View, Animatable {
             ForEach(self.sources, id: \.name) { source in
                 VStack(spacing: compact ? 0 : 1) {
                     HStack(spacing: 3) {
-                        Circle().fill(source.color).frame(width: 5, height: 5)
-                        Text(source.compactName).foregroundStyle(.secondary)
+                        WorkBuddySandSwatch(color: source.color)
+                        Text(source.compactName).foregroundStyle(self.labelColor)
                     }
-                    .font(.system(size: compact ? 9 : 10.5))
+                    .font(self.skin.body(compact ? 9 : 10.5))
                     if compact {
                         HStack(alignment: .firstTextBaseline, spacing: 3) {
                             self.amount(source, size: 10)
@@ -221,8 +253,10 @@ private struct WorkBuddyBalanceInk: View, Animatable {
     }
 
     private func percent(_ source: WorkBuddySandSource, size: CGFloat) -> some View {
-        WorkBuddyNumberText(value: source.percentText, size: size).foregroundStyle(.secondary)
+        WorkBuddyNumberText(value: source.percentText, size: size).foregroundStyle(self.labelColor)
     }
+
+    private var labelColor: Color { self.skin.isClassic ? .secondary : self.skin.secondary }
 
     static func amountText(_ amount: Double) -> String {
         guard amount.isFinite, amount >= 0 else { return "—" }

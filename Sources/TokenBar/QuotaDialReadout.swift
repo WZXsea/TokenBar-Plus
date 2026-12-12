@@ -2,6 +2,7 @@ import SwiftUI
 import TokenBarCore
 
 struct QuotaDialReadout: View {
+    @Environment(\.tokenBarSkin) private var skin
     let snapshot: QuotaSnapshot
     let days: WeeklyQuotaDayBreakdown?
     let weekdaysOnly: Bool
@@ -11,7 +12,7 @@ struct QuotaDialReadout: View {
     let distinguishesExpiredReset: Bool
 
     var body: some View {
-        let history = QuotaDialHistory(weekly: self.snapshot.weekly, days: self.days)
+        let history = QuotaDialHistory(weekly: self.snapshot.weekly, days: self.days, skin: self.skin)
         let pacing = self.pacing
         let size = DashboardLayout.gaugeSize(for: self.snapshot)
         VStack(alignment: .leading, spacing: 4) {
@@ -32,18 +33,19 @@ struct QuotaDialReadout: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     if let weekly = self.snapshot.weekly {
-                        self.balanceRow("本周剩余", window: weekly, tint: .blue, primary: true)
-                        self.resetRow(weekly, tint: .blue)
+                        self.balanceRow("本周剩余", window: weekly, tint: self.skin.weeklyQuotaColor, primary: true)
+                        self.resetRow(weekly, tint: self.skin.weeklyQuotaColor)
                     }
                     if let session = self.snapshot.session {
-                        if self.snapshot.weekly != nil { Divider() }
+                        if self.snapshot.weekly != nil { DashboardSeparator() }
                         self.balanceRow("5 小时剩余", window: session,
-                            tint: Color(red: 0.06, green: 0.73, blue: 0.51), primary: self.snapshot.weekly == nil)
+                            tint: self.skin.sessionQuotaColor, primary: self.snapshot.weekly == nil)
                             .help("内环表示 5 小时窗口内的已用比例")
-                        self.resetRow(session, tint: Color(red: 0.06, green: 0.64, blue: 0.45))
+                        self.resetRow(session, tint: self.skin.isClassic
+                            ? Color(red: 0.06, green: 0.64, blue: 0.45) : self.skin.sessionQuotaColor)
                     }
                 }
-                .font(.system(size: 10))
+                .font(self.skin.body(10))
                 .monospacedDigit()
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -65,15 +67,18 @@ struct QuotaDialReadout: View {
 
     private func balanceRow(_ title: String, window: QuotaWindowSnapshot, tint: Color, primary: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Circle().fill(tint)
+            RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 3).fill(tint)
                 .frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(title).font(.system(size: 11, weight: .medium))
+            Text(title).font(self.skin.body(11, weight: .medium))
             Spacer(minLength: 4)
             if let used = window.gaugeUsedPercent {
                 Text(Self.percent(100 - used))
-                    .font(.system(size: primary ? 18 : 14, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(primary ? 18 : 14))
+                    .foregroundStyle(self.skin.isClassic ? self.skin.primary : tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             } else {
-                Text("用量待获取").foregroundStyle(.secondary)
+                Text("用量待获取").foregroundStyle(self.skin.secondary)
             }
         }
     }
@@ -82,24 +87,27 @@ struct QuotaDialReadout: View {
         TimelineView(.everyMinute) { timeline in
             HStack(spacing: 5) {
                 Image(systemName: "calendar")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(self.skin.body(10, weight: .medium))
                     .foregroundStyle(tint)
                     .frame(width: 17, height: 17)
-                    .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                    .background(tint.opacity(0.1),
+                        in: TokenBarSkinShape(skin: self.skin, radius: self.skin.isClassic ? 4 : self.skin.controlRadius))
                     .accessibilityHidden(true)
                 if let reset = window.resetsAt, reset > timeline.date || self.distinguishesExpiredReset {
                     let expired = reset <= timeline.date
-                    Text(expired || self.showsCachedReset ? "记录" : "重置").foregroundStyle(.secondary)
+                    Text(expired || self.showsCachedReset ? "记录" : "重置").foregroundStyle(self.skin.secondary)
                     Text(Self.resetTime(reset))
-                        .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                        .font(self.skin.dashboardMetric(10, weight: .medium, classicDesign: .default)).monospacedDigit()
                     Spacer(minLength: 2)
                     Text(expired ? "待确认" : Self.resetCountdown(reset.timeIntervalSince(timeline.date)))
-                        .font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                        .font(self.skin.dashboardMetric(9.5, weight: .medium, classicDesign: .default)).monospacedDigit()
                         .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background((expired ? Color.orange : tint).opacity(0.12), in: Capsule())
+                        .foregroundStyle(expired && !self.skin.isClassic ? self.skin.warning : self.skin.primary)
+                        .background((expired ? (self.skin.isClassic ? Color.orange : self.skin.warning) : tint).opacity(0.12),
+                            in: TokenBarSkinShape(skin: self.skin, radius: self.skin.isClassic ? 12 : self.skin.controlRadius))
                         .accessibilityLabel(expired ? "已到记录的重置时间，待确认" : Self.resetCountdown(reset.timeIntervalSince(timeline.date)))
                 } else {
-                    Text("重置时间待获取").foregroundStyle(.secondary)
+                    Text("重置时间待获取").foregroundStyle(self.skin.secondary)
                 }
             }
             .lineLimit(1)
@@ -119,22 +127,26 @@ struct QuotaDialReadout: View {
         HStack(spacing: 2) {
             ForEach(entries) { entry in
                 HStack(spacing: 3) {
+                    let indicator = RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 2.5)
                     if let value = entry.value {
-                        Circle().fill(entry.color.opacity(value > 0 ? 1 : 0.40))
+                        indicator.fill(entry.color.opacity(value > 0 ? 1 : 0.40))
                             .frame(width: 5, height: 5)
                     } else {
-                        Circle().strokeBorder(entry.color, lineWidth: 1)
+                        indicator.strokeBorder(entry.color, lineWidth: 1)
                             .frame(width: 5, height: 5)
                     }
                     Text(entry.label)
-                        .font(.system(size: 10, weight: entry.isToday ? .semibold : .regular))
-                        .foregroundStyle(entry.isToday ? Color.primary : .secondary)
+                        .font(self.skin.body(10, weight: entry.isToday ? .semibold : .regular))
+                        .foregroundStyle(entry.isToday ? self.skin.primary : self.skin.secondary)
                         .monospacedDigit()
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
                 .background {
-                    if entry.isToday { Capsule().fill(entry.color.opacity(0.13)) }
+                    if entry.isToday {
+                        TokenBarSkinShape(skin: self.skin, radius: self.skin.isClassic ? 12 : self.skin.controlRadius)
+                            .fill(entry.color.opacity(0.13))
+                    }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(entry.help)
@@ -190,7 +202,7 @@ struct QuotaDialHistory {
         return text
     }
 
-    init(weekly: QuotaWindowSnapshot?, days: WeeklyQuotaDayBreakdown?) {
+    init(weekly: QuotaWindowSnapshot?, days: WeeklyQuotaDayBreakdown?, skin: TokenBarSkinStyle = .classic) {
         guard let total = weekly?.gaugeUsedPercent else {
             self.segments = []
             self.dates = []
@@ -204,7 +216,11 @@ struct QuotaDialHistory {
             return
         }
         func color(_ date: String) -> Color {
-            date == days.todayDateKey ? Color(red: 0.961, green: 0.620, blue: 0.043) : Self.dayColor(date)
+            if date == days.todayDateKey {
+                return skin.isClassic ? Color(red: 0.961, green: 0.620, blue: 0.043) : skin.warning
+            }
+            guard let weekday = Self.weekday(date) else { return skin.weeklyQuotaColor }
+            return skin.isClassic ? Self.dayColor(weekday) : skin.seriesColor(weekday - 1)
         }
         self.segments = days.days.map { QuotaGaugeSegment(percent: $0.usedPercentagePoints, color: color($0.date)) }
         self.dates = days.statisticsDays.map { day in
@@ -229,12 +245,16 @@ struct QuotaDialHistory {
     }
 
     // The seven historical colors follow calendar weekdays so a late sample never recolors adjacent dates.
-    private static func dayColor(_ dateKey: String) -> Color {
+    private static func weekday(_ dateKey: String) -> Int? {
         let format = Date.ISO8601FormatStyle(timeZone: .gmt).year().month().day()
-        guard let date = try? format.parse(dateKey) else { return .blue }
+        guard let date = try? format.parse(dateKey) else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
-        switch calendar.component(.weekday, from: date) {
+        return calendar.component(.weekday, from: date)
+    }
+
+    private static func dayColor(_ weekday: Int) -> Color {
+        switch weekday {
         case 2: return Color(red: 0.376, green: 0.647, blue: 0.980)
         case 3: return Color(red: 0.145, green: 0.388, blue: 0.922)
         case 4: return Color(red: 0.659, green: 0.333, blue: 0.969)

@@ -1,11 +1,14 @@
+import AppKit
 import Charts
 import SwiftUI
 import TokenBarCore
 
 struct DashboardSummaryView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let defaultSections: [TokenBarDashboardSection] = [.speed, .quota, .today, .weeklyReset, .activity]
 
     @Bindable var model: DashboardModel
+    @State private var filterStore = DashboardFilterStore()
     let showsClaude: Bool
     let showsGrok: Bool
     let showsAntigravity: Bool
@@ -61,28 +64,33 @@ struct DashboardSummaryView: View {
                     showsAntigravity: self.showsAntigravity,
                     showsZCode: self.showsZCode,
                     showsWorkBuddy: self.showsWorkBuddy))
+                .background(SkinRowBackdrop(skin: self.skin, role: .header))
             ForEach(Self.summarySections(
                 self.sections,
                 providesQuota: self.model.providesQuota(for: self.model.scope.platform),
                 platform: self.model.scope.platform), id: \.self)
             { section in
                 if section == .activity {
-                    Divider().padding(.horizontal, 12).frame(height: 1)
+                    DashboardSeparator().padding(.horizontal, 12).frame(height: 1)
                     ActivitySummarySection(
                         state: self.model.visibleActivity,
                         accentColor: self.accentColor,
                         showsChevron: false,
                         model: self.model,
-                        platform: self.model.scope.platform)
+                        platform: self.model.scope.platform,
+                        filters: self.filterStore[self.model.scope])
                         .frame(height: ActivitySummarySection.preferredHeight)
+                        .background(SkinRowBackdrop(skin: self.skin, role: .dashboard(.activity)))
                 } else {
                     DashboardSectionContentView(
                         section: section,
                         model: self.model,
                         usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                         accentColor: self.accentColor,
+                        filterStore: self.filterStore,
                         showsWeeklyUsage: self.sections.contains(.quota) && self.sections.contains(.weeklyReset),
                         onConnectWorkBuddy: self.onConnectWorkBuddy, quotaPresentation: self.quotaPresentation)
+                        .background(SkinRowBackdrop(skin: self.skin, role: .dashboard(section)))
                 }
             }
         }
@@ -120,6 +128,7 @@ struct DashboardSectionContentView: View {
     @Bindable var model: DashboardModel
     let usesWeekdayWeeklyPacing: Bool
     let accentColor: Color
+    let filterStore: DashboardFilterStore
     var showsResetCredits = true
     var showsWeeklyUsage = false
     var onConnectWorkBuddy: (() -> Void)?
@@ -169,7 +178,7 @@ struct DashboardSectionContentView: View {
                 providesQuota: self.model.providesQuota(for: platform), platform: platform,
                 workBuddyDetailsExpanded: self.workBuddyDetailsExpanded)
             VStack(spacing: 0) {
-                Divider().padding(.horizontal, 12).frame(height: 1)
+                DashboardSeparator().padding(.horizontal, 12).frame(height: 1)
                 self.sectionContent
                     .frame(height: height - 1, alignment: .top)
             }
@@ -189,7 +198,8 @@ struct DashboardSectionContentView: View {
             SpeedSummarySection(
                 snapshot: self.model.visibleActivitySnapshot,
                 platform: platform,
-                accentColor: self.accentColor)
+                accentColor: self.accentColor,
+                filters: self.filterStore[self.model.scope])
         case .quota where platform == .workbuddy:
             WorkBuddyCreditsSection(
                 state: quotaState, reading: self.model.workBuddyCreditReading(), menuOpenedAt: self.quotaPresentation?.openedAt,
@@ -235,51 +245,45 @@ struct DashboardSectionContentView: View {
 }
 
 struct SpeedSummarySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 176
     let snapshot: ActivitySnapshot?
     let platform: TokenPlatform
     let accentColor: Color
-    @State private var selectedScope: SpeedAgentScope = .main
-    @State private var selectedModel: String? = {
-        #if DEBUG
-        return ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SPEED_MODEL"]
-        #else
-        return nil
-        #endif
-    }()
+    @Bindable var filters: DashboardFilters
 
     private var selection: SpeedModelPresentation {
-        SpeedModelPresentation(snapshot: self.snapshot, platform: self.platform, scope: self.selectedScope, model: self.selectedModel)
+        SpeedModelPresentation(snapshot: self.snapshot, platform: self.platform, scope: self.filters.speedScope, model: self.filters.speedModel)
     }
 
     var body: some View {
         let selection = self.selection
         let presentation = selection.summary
+        let colors = self.skin.modelSeriesColors(selection.models, classicAccent: self.accentColor, lead: self.skin.line)
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline) {
-                Text(SpeedSummaryPresentation.title(for: self.platform)).font(.system(size: 12, weight: .semibold))
+                Text(SpeedSummaryPresentation.title(for: self.platform))
+                    .font(self.skin.title(12))
+                    .skinSectionTitle()
                 Spacer()
-                Picker("智能体", selection: self.$selectedScope) {
-                    ForEach(SpeedAgentScope.allCases, id: \.self) { scope in
-                        Text(scope.displayName).tag(scope)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.mini)
-                .labelsHidden()
+                DashboardSegmentedPicker(title: "智能体", selection: self.$filters.speedScope,
+                    choices: SpeedAgentScope.allCases, label: \.displayName)
                 .frame(width: 112)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(presentation.latestSpeedValueText)
-                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .font(self.skin.id == .paper ? .custom("Georgia-Bold", fixedSize: 26) : self.skin.dashboardMetric(26))
                     .monospacedDigit()
-                    .foregroundStyle(presentation.latestSample == nil ? Color.secondary : self.accentColor)
-                Text("tok/s").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    .foregroundStyle(presentation.latestSample == nil ? self.skin.secondary
+                        : (self.skin.isClassic ? self.accentColor : self.skin.speed))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text("tok/s").font(self.skin.body(11, weight: .medium)).foregroundStyle(self.skin.secondary)
                 Spacer()
             }
             HStack {
-                self.metric(self.selectedModel == nil ? "今日全体均速" : "样本均速",
-                    value: self.selectedModel == nil ? presentation.todaySpeedText
+                self.metric(self.filters.speedModel == nil ? "今日全体均速" : "样本均速",
+                    value: self.filters.speedModel == nil ? presentation.todaySpeedText
                         : selection.sampleTokensPerSecond.map { SpeedSummaryPresentation.rateValueText($0) + " tok/s" } ?? "—")
                 Spacer(minLength: 4)
                 self.metric("首 token", value: presentation.latestFirstTokenText)
@@ -288,47 +292,68 @@ struct SpeedSummarySection: View {
                 HStack(spacing: 5) {
                     self.modelButton(nil, label: "全部")
                     ForEach(selection.models, id: \.self) { model in
-                        self.modelButton(model, label: model)
+                        self.modelButton(model, label: model, color: colors[model])
                     }
                 }
             }
             .frame(height: 18)
-            SpeedTrendChartView(points: selection.points, accentColor: self.accentColor)
+            SpeedTrendChartView(points: selection.points, colors: colors)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 5)
         .frame(height: Self.preferredHeight, alignment: .topLeading)
-        .onChange(of: self.platform) { self.selectedModel = nil; self.selectedScope = .main }
-        .onChange(of: self.selectedScope) { self.selectedModel = nil }
-        .onChange(of: selection.models) { _, models in
-            if let selectedModel = self.selectedModel, !models.contains(selectedModel) { self.selectedModel = nil }
+        .onChange(of: selection.models, initial: true) { _, models in
+            if self.snapshot != nil, let selected = self.filters.speedModel, !models.contains(selected) {
+                self.filters.speedModel = nil
+            }
         }
         .help(SpeedSummaryPresentation.helpText(for: self.platform))
     }
 
-    private func modelButton(_ model: String?, label: String) -> some View {
-        Button { self.selectedModel = model } label: {
+    private func modelButton(_ model: String?, label: String, color: Color? = nil) -> some View {
+        Button { self.filters.speedModel = model } label: {
             HStack(spacing: 3) {
-                if let model {
-                    Circle().fill(SpeedTrendChartView.modelColor(model: model, accentColor: self.accentColor))
+                if let color {
+                    RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 2.5)
+                        .fill(color)
                         .frame(width: 5, height: 5)
                 }
-                Text(label).font(.system(size: 9, weight: self.selectedModel == model ? .semibold : .regular))
+                Text(label).font(self.skin.body(9, weight: self.filters.speedModel == model ? .semibold : .regular))
             }
             .padding(.horizontal, 5).padding(.vertical, 2)
-            .background(self.selectedModel == model ? self.accentColor.opacity(0.13) : Color.secondary.opacity(0.06),
-                in: RoundedRectangle(cornerRadius: 4))
+            .modifier(SpeedModelSelection(isSelected: self.filters.speedModel == model,
+                accentColor: self.accentColor))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(model.map { "查看 \($0) 速率" } ?? "查看全部模型速率")
-        .accessibilityAddTraits(self.selectedModel == model ? .isSelected : [])
+        .accessibilityAddTraits(self.filters.speedModel == model ? .isSelected : [])
     }
 
     private func metric(_ title: String, value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 10.5, weight: .medium, design: .rounded))
+            Text(title).font(self.skin.body(10)).foregroundStyle(self.skin.secondary)
+            Text(value).font(self.skin.dashboardMetric(10.5, weight: .medium))
                 .monospacedDigit().lineLimit(1)
+        }
+    }
+}
+
+private struct SpeedModelSelection: ViewModifier {
+    @Environment(\.tokenBarSkin) private var skin
+    let isSelected: Bool
+    let accentColor: Color
+
+    func body(content: Content) -> some View {
+        if self.skin.isClassic {
+            content.background(self.isSelected ? self.accentColor.opacity(0.13) : Color.secondary.opacity(0.06),
+                in: RoundedRectangle(cornerRadius: 4))
+        } else {
+            content.skinSelection(self.isSelected)
+                .background {
+                    if !self.isSelected, !self.skin.usesUnderline {
+                        TokenBarSkinShape(skin: self.skin, radius: self.skin.controlRadius).fill(self.skin.surface)
+                    }
+                }
         }
     }
 }
@@ -381,6 +406,7 @@ enum DashboardLayout {
 }
 
 struct DashboardHeaderView: View {
+    @Environment(\.tokenBarSkin) private var skin
     @Bindable var model: DashboardModel
     let showsClaude: Bool
     let showsGrok: Bool
@@ -400,15 +426,15 @@ struct DashboardHeaderView: View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Text("TokenBar")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(self.skin.title(13))
                 Spacer()
                 if self.model.isRefreshing {
                     ProgressView()
                         .controlSize(.mini)
                 }
                 Image(systemName: "clock")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
+                    .font(self.skin.body(9))
+                    .foregroundStyle(self.skin.tertiary)
                     .help(self.updatedText)
                     .accessibilityLabel(self.updatedText)
             }
@@ -440,29 +466,33 @@ struct DashboardHeaderView: View {
 }
 
 private struct DashboardScopeSelector: View {
+    @Environment(\.tokenBarSkin) private var skin
     let selection: DashboardScope
     let scopes: [DashboardScope]
     let accentColor: Color
     let onSelect: (DashboardScope) -> Void
 
+    // Keep the tabs on one line. Reserve the longer labels' natural width
+    // before sharing spare space, even when the skin uses monospaced text.
+    private func minimumWidth(for scope: DashboardScope) -> CGFloat? {
+        guard self.scopes.count > 4 else { return nil }
+        let font = self.skin.typeface == "mono"
+            ? NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+            : NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        return ceil((scope.displayName as NSString).size(withAttributes: [.font: font]).width) + 6
+    }
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(self.scopes) { scope in
                 Text(scope.displayName)
-                    .font(.system(
-                        size: 10.5,
-                        weight: self.selection == scope ? .semibold : .medium))
-                    .foregroundStyle(self.selection == scope ? .primary : .secondary)
+                    .font(self.skin.body(10.5, weight: self.selection == scope ? .semibold : .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity)
+                    .frame(minWidth: self.minimumWidth(for: scope), maxWidth: .infinity)
                     .padding(.vertical, 3)
-                    .background {
-                        if self.selection == scope {
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(self.accentColor.opacity(0.18))
-                        }
-                    }
+                    .modifier(DashboardScopeSelection(isSelected: self.selection == scope,
+                        accentColor: self.accentColor))
                     .contentShape(Rectangle())
                     .onTapGesture {
                         guard self.selection != scope else { return }
@@ -476,10 +506,38 @@ private struct DashboardScopeSelector: View {
             }
         }
         .padding(2)
-        .background(Color.secondary.opacity(0.11))
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background {
+            if self.skin.isClassic {
+                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.secondary.opacity(0.11))
+            } else if !self.skin.usesUnderline {
+                let shape = TokenBarSkinShape(skin: self.skin, radius: self.skin.controlRadius)
+                shape.fill(self.skin.surface)
+                    .overlay(shape.strokeBorder(self.skin.border, lineWidth: self.skin.borderWidth))
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("平台")
+    }
+}
+
+private struct DashboardScopeSelection: ViewModifier {
+    @Environment(\.tokenBarSkin) private var skin
+    let isSelected: Bool
+    let accentColor: Color
+
+    func body(content: Content) -> some View {
+        if self.skin.isClassic {
+            content
+                .foregroundStyle(self.isSelected ? Color.primary : Color.secondary)
+                .background {
+                    if self.isSelected {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(self.accentColor.opacity(0.18))
+                    }
+                }
+        } else {
+            content.skinSelection(self.isSelected)
+        }
     }
 }
 
@@ -514,16 +572,29 @@ struct QuotaPlanBadgePresentation: Equatable {
 }
 
 struct QuotaPlanBadge: View {
+    @Environment(\.tokenBarSkin) private var skin
     let presentation: QuotaPlanBadgePresentation
 
     var body: some View {
         Group {
-            if self.presentation.style == .premium {
+            if !self.skin.isClassic {
+                let isPremium = self.presentation.style == .premium
+                let shape = TokenBarSkinShape(skin: self.skin, radius: self.skin.controlRadius)
+                HStack(spacing: 3) {
+                    if isPremium { Image(systemName: "crown.fill").font(self.skin.body(8, weight: .semibold)) }
+                    Text(self.presentation.title).font(self.skin.body(9, weight: .semibold))
+                }
+                .foregroundStyle(isPremium ? self.skin.badge : self.skin.secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 17)
+                .background(shape.fill(isPremium ? self.skin.badge.opacity(0.12) : self.skin.surface))
+                .overlay(shape.strokeBorder(self.skin.border, lineWidth: self.skin.borderWidth))
+            } else if self.presentation.style == .premium {
                 HStack(spacing: 3) {
                     Image(systemName: "crown.fill")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(self.skin.body(8, weight: .semibold))
                     Text(self.presentation.title)
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
+                        .font(self.skin.dashboardMetric(9, weight: .heavy))
                 }
                 .foregroundStyle(Color(red: 0.31, green: 0.20, blue: 0.04))
                 .padding(.horizontal, 6)
@@ -536,8 +607,8 @@ struct QuotaPlanBadge: View {
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5))
             } else {
                 Text(self.presentation.title)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(9, weight: .medium))
+                    .foregroundStyle(self.skin.secondary)
                     .padding(.horizontal, 6)
                     .frame(height: 17)
                     .background(Color.secondary.opacity(0.10), in: Capsule())
@@ -551,6 +622,7 @@ struct QuotaPlanBadge: View {
 }
 
 private struct QuotaSummarySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     let state: DashboardSourceState<QuotaSnapshot>
     let platform: TokenPlatform
     let usesWeekdayWeeklyPacing: Bool
@@ -565,7 +637,8 @@ private struct QuotaSummarySection: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("额度")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(self.skin.title(12))
+                    .skinSectionTitle()
                 if let plan = QuotaPlanBadgePresentation(snapshot: self.state.value) {
                     QuotaPlanBadge(presentation: plan)
                         .frame(height: 14)
@@ -575,22 +648,22 @@ private struct QuotaSummarySection: View {
                     HStack(spacing: 4) {
                         if let sample = self.state.value {
                             Text("上次采样 \(sample.updatedAt.compactQuotaTimeText)")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(self.skin.secondary)
                         }
-                        Text("刷新失败").foregroundStyle(.orange)
+                        Text("刷新失败").foregroundStyle(self.skin.isClassic ? .orange : self.skin.warning)
                     }
-                    .font(.system(size: 10))
+                    .font(self.skin.body(10))
                     .lineLimit(1)
                     .help(error)
                 } else if let snapshot = self.state.value, snapshot.origin == .antigravityCLI {
                     Text("CLI · \(snapshot.updatedAt.compactQuotaTimeText)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10))
+                        .foregroundStyle(self.skin.secondary)
                         .help(self.sampleText(snapshot))
                 } else if self.state.errorMessage != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .font(self.skin.body(10))
+                        .foregroundStyle(self.skin.isClassic ? .orange : self.skin.warning)
                         .help(self.state.errorMessage ?? "额度刷新失败")
                 }
             }
@@ -607,23 +680,25 @@ private struct QuotaSummarySection: View {
             if self.showsWeeklyUsage {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("重置以来").foregroundStyle(.secondary)
+                        Text("重置以来").foregroundStyle(self.skin.secondary)
                         Spacer()
                         if let totals = self.validWeeklyUsage?.totals {
                             Text("\(totals.tokens.total.compactCount) token")
-                                .fontWeight(.medium).monospacedDigit()
+                                .font(self.skin.dashboardMetric(10.5, weight: .medium, classicDesign: .default))
+                                .monospacedDigit()
                             Text(totals.costUsd.costText(tokenTotal: totals.tokens.total))
-                                .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                                .font(self.skin.dashboardMetric(10.5, weight: .regular, classicDesign: .default))
+                                .foregroundStyle(self.skin.cost)
                         }
                     }
                     if let totals = self.validWeeklyUsage?.totals {
                         Text("\(totals.sessionCount) 个会话 · \(totals.requestCount) 轮")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(self.skin.secondary)
                     } else {
                         InlinePlaceholder(text: "重置后的用量待获取")
                     }
                 }
-                .font(.system(size: 10.5))
+                .font(self.skin.body(10.5))
                 .frame(height: 32, alignment: .center)
             }
             if self.showsResetCredits, let resetCredits = self.state.value?.resetCredits {
@@ -660,27 +735,28 @@ private struct QuotaSummarySection: View {
 }
 
 private struct ResetCreditsRow: View {
+    @Environment(\.tokenBarSkin) private var skin
     let snapshot: QuotaResetCreditsSnapshot
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "arrow.counterclockwise.circle")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10.5, weight: .medium))
+                .foregroundStyle(self.skin.secondary)
             Text("额外重置")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(self.skin.body(11.5, weight: .medium))
             Spacer()
             Text(self.countText)
-                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .font(self.skin.dashboardMetric(11.5))
                 .monospacedDigit()
             if let expiration = self.snapshot.nextExpiresAt {
                 Text("· \(expiration.compactFutureText)到期")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
             }
             Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.tertiary)
+                .font(self.skin.body(9, weight: .semibold))
+                .foregroundStyle(self.skin.tertiary)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("额外重置，\(self.countText)，展开查看全部记录")
@@ -747,6 +823,7 @@ enum ResetCreditsDetailPresentation {
 }
 
 struct ResetCreditsDetailHeaderView: View {
+    @Environment(\.tokenBarSkin) private var skin
     let snapshot: QuotaResetCreditsSnapshot
 
     static func preferredHeight(for snapshot: QuotaResetCreditsSnapshot) -> CGFloat {
@@ -760,13 +837,13 @@ struct ResetCreditsDetailHeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("额外重置")
-                .font(.system(size: 13, weight: .semibold))
+                .font(self.skin.body(13, weight: .semibold))
             Text(ResetCreditsDetailPresentation.countText(self.snapshot))
-                .font(.system(size: 11, weight: .medium))
+                .font(self.skin.body(11, weight: .medium))
             if Self.showsServerCount(self.snapshot), let count = self.snapshot.serverAvailableCount {
                 Text("服务端标记可用 \(count) 次；上方为采样时仍有效的次数。")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(9.5))
+                    .foregroundStyle(self.skin.secondary)
                     .lineLimit(1)
             }
         }
@@ -777,6 +854,7 @@ struct ResetCreditsDetailHeaderView: View {
 }
 
 struct ResetCreditDetailEntryView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 48
     let credit: QuotaResetCredit
     let index: Int
@@ -785,12 +863,13 @@ struct ResetCreditDetailEntryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(ResetCreditsDetailPresentation.title(for: self.credit, index: self.index, sampledAt: self.sampledAt))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(self.credit.isAvailable(at: self.sampledAt) ? Color.green : Color.primary)
+                .font(self.skin.body(11.5, weight: .medium))
+                .foregroundStyle(self.credit.isAvailable(at: self.sampledAt)
+                    ? (self.skin.isClassic ? Color.green : self.skin.success) : self.skin.primary)
                 .lineLimit(1)
             Text(ResetCreditsDetailPresentation.expirationText(for: self.credit))
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10))
+                .foregroundStyle(self.skin.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
@@ -803,13 +882,14 @@ struct ResetCreditDetailEntryView: View {
 }
 
 struct ResetCreditsDetailEmptyView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 48
     let snapshot: QuotaResetCreditsSnapshot
 
     var body: some View {
         Text(ResetCreditsDetailPresentation.emptyText(self.snapshot))
-            .font(.system(size: 10.5))
-            .foregroundStyle(.secondary)
+            .font(self.skin.body(10.5))
+            .foregroundStyle(self.skin.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .frame(height: Self.preferredHeight)
@@ -817,13 +897,14 @@ struct ResetCreditsDetailEmptyView: View {
 }
 
 struct ResetCreditsDetailFooterView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 28
     let sampledAt: Date
 
     var body: some View {
         Text("本次返回的全部记录 · 采样：\(ResetCreditsDetailPresentation.timestampText(self.sampledAt))")
-            .font(.system(size: 9.5))
-            .foregroundStyle(.secondary)
+            .font(self.skin.body(9.5))
+            .foregroundStyle(self.skin.secondary)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
@@ -846,7 +927,7 @@ struct ResetCreditsDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             ResetCreditsDetailHeaderView(snapshot: self.snapshot)
-            Divider().frame(height: 1)
+            DashboardSeparator().frame(height: 1)
             if self.snapshot.credits.isEmpty {
                 ResetCreditsDetailEmptyView(snapshot: self.snapshot)
             } else {
@@ -854,7 +935,7 @@ struct ResetCreditsDetailView: View {
                     ResetCreditDetailEntryView(credit: credit, index: index, sampledAt: self.sampledAt)
                 }
             }
-            Divider().frame(height: 1)
+            DashboardSeparator().frame(height: 1)
             ResetCreditsDetailFooterView(sampledAt: self.sampledAt)
         }
         .frame(width: Self.preferredWidth, height: Self.preferredHeight(for: self.snapshot))
@@ -862,6 +943,7 @@ struct ResetCreditsDetailView: View {
 }
 
 private struct WeeklyResetActivitySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     let quota: QuotaSnapshot?
     let state: DashboardSourceState<ActivitySnapshot>
     let usesWeekdayWeeklyPacing: Bool
@@ -888,15 +970,16 @@ private struct WeeklyResetActivitySection: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("每周重置以来")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(self.skin.title(12))
+                    .skinSectionTitle()
                 Spacer()
                 if let totals = self.summary?.totals {
                     Text(totals.tokens.total.compactCount)
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .font(self.skin.dashboardMetric(16))
                         .monospacedDigit()
                     Text("token")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5))
+                        .foregroundStyle(self.skin.secondary)
                 }
             }
 
@@ -910,11 +993,11 @@ private struct WeeklyResetActivitySection: View {
                         "\(totals.sessionCount) 个会话 · \(totals.requestCount) 轮")
                     Spacer(minLength: 6)
                     Text(totals.costUsd.costText(tokenTotal: totals.tokens.total))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                        .font(self.skin.dashboardMetric(10.5, classicDesign: .monospaced))
+                        .foregroundStyle(self.skin.cost)
                 }
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10.5))
+                .foregroundStyle(self.skin.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
             } else {
@@ -942,6 +1025,7 @@ private struct WeeklyResetActivitySection: View {
 }
 
 private struct TodaySummarySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     let state: DashboardSourceState<ActivitySnapshot>
     let weeklyQuotaUsage: WeeklyQuotaDailyUsage?
     var dayBreakdown: WeeklyQuotaDayBreakdown?
@@ -954,31 +1038,36 @@ private struct TodaySummarySection: View {
             if let totals = self.state.value?.today {
                 HStack(alignment: .firstTextBaseline) {
                     Text("今日")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(self.skin.title(12))
+                        .skinSectionTitle()
                     Spacer()
                     Text(totals.tokens.total.compactCount)
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .font(self.skin.dashboardMetric(20))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Text("token")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5))
+                        .foregroundStyle(self.skin.secondary)
                     Text(totals.costUsd.costText(tokenTotal: totals.tokens.total))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                        .font(self.skin.dashboardMetric(11, classicDesign: .monospaced))
+                        .foregroundStyle(self.skin.cost)
                 }
 
                 if self.showsQuotaUsage {
                     HStack(spacing: 4) {
                         Text(self.weeklyQuotaUsage == nil && self.dayBreakdown?.wasAdjustedForQuotaCorrection == true ? "今日估算周额度" : "今日已用周额度")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(self.skin.secondary)
                         Text(QuotaDayText.value(self.weeklyQuotaUsage?.usedPercentagePoints ?? self.dayBreakdown?.todayUsedPercentagePoints,
                             partial: self.weeklyQuotaUsage?.isPartial ?? self.dayBreakdown?.todayIsPartial ?? false,
                             adjusted: self.weeklyQuotaUsage == nil && self.dayBreakdown?.wasAdjustedForQuotaCorrection == true,
                             unknown: "待记录"))
-                            .fontWeight(.medium).foregroundStyle(self.accentColor).monospacedDigit()
+                            .font(self.skin.dashboardMetric(10, weight: .medium, classicDesign: .default))
+                            .foregroundStyle(self.skin.isClassic ? self.accentColor : self.skin.accent)
+                            .monospacedDigit()
                         Spacer()
                     }
-                    .font(.system(size: 10))
+                    .font(self.skin.body(10))
                     .help("占完整周额度的比例，按统计日累计已记录增量，包含当日重置前的用量；表盘仅统计本周期。≥ 表示当天的部分记录，≈ 表示校正估算。")
                 }
 
@@ -996,7 +1085,8 @@ private struct TodaySummarySection: View {
             } else {
                 HStack {
                     Text("今日")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(self.skin.title(12))
+                        .skinSectionTitle()
                     Spacer()
                     InlinePlaceholder(text: self.state.isRefreshing ? "正在扫描使用记录…" : "等待今日使用记录")
                 }
@@ -1010,6 +1100,7 @@ private struct TodaySummarySection: View {
 }
 
 struct WeeklyQuotaUsageLabel: View {
+    @Environment(\.tokenBarSkin) private var skin
     let usage: WeeklyQuotaDailyUsage
     let usesWeekdayWeeklyPacing: Bool
     let accentColor: Color
@@ -1018,10 +1109,10 @@ struct WeeklyQuotaUsageLabel: View {
     var body: some View {
         HStack(spacing: 3) {
             Text(self.leadingSeparator ? "· 每周额度" : "每周额度")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(10.5))
+                .foregroundStyle(self.skin.secondary)
             Text(self.usage.menuValueText)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .font(self.skin.dashboardMetric(11))
                 .monospacedDigit()
                 .foregroundStyle(self.tint)
         }
@@ -1038,10 +1129,10 @@ struct WeeklyQuotaUsageLabel: View {
 
     private var tint: Color {
         switch self.usage.usedPercentagePoints / self.evenDailyShare {
-        case ..<0.85: TokenBarPalette.mint
-        case ..<1.25: self.accentColor
-        case ..<2: Color.orange
-        default: Color.red
+        case ..<0.85: self.skin.isClassic ? TokenBarPalette.mint : self.skin.success
+        case ..<1.25: self.skin.isClassic ? self.accentColor : self.skin.accent
+        case ..<2: self.skin.isClassic ? .orange : self.skin.warning
+        default: self.skin.isClassic ? .red : self.skin.danger
         }
     }
 
@@ -1055,6 +1146,7 @@ struct WeeklyQuotaUsageLabel: View {
 }
 
 struct ActivityTotalsBreakdown: View {
+    @Environment(\.tokenBarSkin) private var skin
     let totals: ActivityTotals
     let performanceText: String?
     let accentColor: Color
@@ -1074,25 +1166,25 @@ struct ActivityTotalsBreakdown: View {
                     label: "输入",
                     value: self.totals.tokens.displayedInput,
                     costUsd: self.totals.tokenCosts?.displayedInput,
-                    color: self.accentColor)
+                    color: self.skin.isClassic ? self.accentColor : self.skin.input)
                 TokenLegend(
                     label: "输出",
                     value: self.totals.tokens.output,
                     costUsd: self.totals.tokenCosts?.output,
-                    color: TokenBarPalette.blue)
+                    color: self.skin.isClassic ? TokenBarPalette.blue : self.skin.output)
             }
             HStack(spacing: 16) {
                 TokenLegend(
                     label: self.showsCachePercentage ? "缓存 \(self.totals.tokens.cachePercentageText)" : "缓存",
                     value: self.totals.tokens.displayedCache,
                     costUsd: self.totals.tokenCosts?.displayedCache,
-                    color: TokenBarPalette.mint)
+                    color: self.skin.isClassic ? TokenBarPalette.mint : self.skin.cache)
                     .help("命中率为缓存读取量占全部输入 token 的比例。")
                 TokenLegend(
                     label: "推理",
                     value: self.totals.tokens.reasoning,
                     costUsd: self.totals.tokenCosts?.reasoning,
-                    color: TokenBarPalette.orange)
+                    color: self.skin.isClassic ? TokenBarPalette.orange : self.skin.reasoning)
             }
 
             if self.showsMetadata || self.showsTotalCost {
@@ -1103,12 +1195,12 @@ struct ActivityTotalsBreakdown: View {
                 Spacer()
                 if self.showsTotalCost {
                     Text(self.totals.costUsd.costText(tokenTotal: self.totals.tokens.total))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(TokenBarVisualStyle.costAccentColor)
+                        .font(self.skin.dashboardMetric(10.5, classicDesign: .monospaced))
+                        .foregroundStyle(self.skin.cost)
                 }
             }
-            .font(.system(size: 10.5))
-            .foregroundStyle(.secondary)
+            .font(self.skin.body(10.5))
+            .foregroundStyle(self.skin.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.82)
             .help(self.metadataText)
@@ -1127,25 +1219,30 @@ struct ActivityTotalsBreakdown: View {
 }
 
 private struct TokenStackedBar: View {
+    @Environment(\.tokenBarSkin) private var skin
     let tokens: TokenBreakdown
     let accentColor: Color
 
     private var components: [TokenComponent] {
         [
-            TokenComponent(id: "input", value: self.tokens.displayedInput, color: self.accentColor),
-            TokenComponent(id: "output", value: self.tokens.output, color: TokenBarPalette.blue),
+            TokenComponent(id: "input", value: self.tokens.displayedInput,
+                color: self.skin.isClassic ? self.accentColor : self.skin.input),
+            TokenComponent(id: "output", value: self.tokens.output,
+                color: self.skin.isClassic ? TokenBarPalette.blue : self.skin.output),
             TokenComponent(
                 id: "cache",
                 value: self.tokens.displayedCache,
-                color: TokenBarPalette.mint),
-            TokenComponent(id: "reasoning", value: self.tokens.reasoning, color: TokenBarPalette.orange),
+                color: self.skin.isClassic ? TokenBarPalette.mint : self.skin.cache),
+            TokenComponent(id: "reasoning", value: self.tokens.reasoning,
+                color: self.skin.isClassic ? TokenBarPalette.orange : self.skin.reasoning),
         ].filter { $0.value > 0 }
     }
 
     var body: some View {
         GeometryReader { proxy in
+            let track = RoundedRectangle(cornerRadius: self.skin.isClassic ? 4 : self.skin.barRadius)
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.secondary.opacity(0.16))
+                track.fill(self.skin.isClassic ? Color.secondary.opacity(0.16) : self.skin.track)
                 if self.tokens.total > 0 {
                     HStack(spacing: 1) {
                         ForEach(self.components) { component in
@@ -1158,9 +1255,10 @@ private struct TokenStackedBar: View {
                                             * CGFloat(component.value) / CGFloat(self.tokens.total)))
                         }
                     }
-                    .clipShape(Capsule())
+                    .clipShape(track)
                 }
             }
+            .dashboardMeter(self.skin)
         }
         .frame(height: 8)
     }
@@ -1173,6 +1271,7 @@ private struct TokenComponent: Identifiable {
 }
 
 private struct TokenLegend: View {
+    @Environment(\.tokenBarSkin) private var skin
     let label: String
     let value: Int64
     let costUsd: Double?
@@ -1180,25 +1279,26 @@ private struct TokenLegend: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Circle()
+            RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 3)
                 .fill(self.color)
                 .frame(width: 6, height: 6)
             Text(self.label)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(self.skin.secondary)
             Spacer(minLength: 4)
             Text(self.value.compactCount)
+                .font(self.skin.dashboardMetric(10.5, weight: .regular, classicDesign: .default))
                 .monospacedDigit()
             if let costText = self.costText {
                 Text(costText)
-                    .fontWeight(.regular)
-                    .foregroundStyle(TokenBarVisualStyle.costAccentColor.opacity(0.76))
+                    .font(self.skin.dashboardMetric(10.5, weight: .regular, classicDesign: .default))
+                    .foregroundStyle(self.skin.cost.opacity(0.76))
                     .monospacedDigit()
             } else {
                 Text("—")
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(self.skin.tertiary)
             }
         }
-        .font(.system(size: 10.5))
+        .font(self.skin.body(10.5))
         .frame(maxWidth: .infinity)
         .lineLimit(1)
     }
@@ -1218,12 +1318,13 @@ private enum QuotaDayText {
 }
 
 private struct InlinePlaceholder: View {
+    @Environment(\.tokenBarSkin) private var skin
     let text: String
 
     var body: some View {
         Text(self.text)
-            .font(.system(size: 10.5))
-            .foregroundStyle(.secondary)
+            .font(self.skin.body(10.5))
+            .foregroundStyle(self.skin.secondary)
             .lineLimit(1)
     }
 }

@@ -91,6 +91,192 @@ function checkSavedLayout(connection) {
   }, "Rendered dashboard did not preserve customized section order and visibility");
 }
 
+async function verifyAppearance(connection, legacySettings, capture, report) {
+  const skin = () => connection.evaluate("document.documentElement.dataset.skin");
+  const choose = id => connection.evaluate("document.querySelector('[data-choose-skin=" + JSON.stringify(id) + "]').click()");
+  const field = (name, value) => connection.evaluate(`(() => {
+    const control = document.querySelector('form').elements.namedItem(${JSON.stringify(name)});
+    if (typeof ${JSON.stringify(value)} === 'boolean') control.checked = ${JSON.stringify(value)};
+    else control.value = ${JSON.stringify(value)};
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  assert.equal(await skin(), "glass");
+  assert.equal((await connection.invoke("get_appearance")).skin, "glass");
+  assert.equal(await connection.evaluate("document.querySelectorAll('.skin-gallery [data-choose-skin]').length"), 11);
+  await connection.evaluate("document.querySelector('#settings-appearance').open = true");
+  await field("recentLimit", "5");
+
+  const variants = ["graphite", "midnight", "paper", "amber", "vfd", "swiss", "cyber", "celadon", "pop", "abyss", "glass"];
+  for (const id of variants) {
+    await choose(id);
+    assert.equal(await skin(), id);
+    assert.equal(await connection.evaluate("document.querySelector('[aria-pressed=true][data-choose-skin]').dataset.chooseSkin"), id);
+    await connection.evaluate("document.querySelector('.settings .back').click()");
+    await until(() => connection.evaluate("!!document.querySelector('[data-panel=today]') && !document.querySelector('#app').getAnimations().length"),
+      "The themed dashboard did not settle");
+    assert.equal(await connection.evaluate("document.querySelector('.speed-filters [data-model][aria-pressed=true]')?.dataset.model"),
+      "gpt-5.4-mini");
+    assert.equal(await connection.evaluate("document.querySelector('.history-range [aria-pressed=true]')?.textContent"), "近 30 天");
+    if (["paper", "celadon"].includes(id)) {
+      assert.equal(await connection.evaluate("getComputedStyle(document.querySelector('.provider-tabs .selected')).backgroundColor"),
+        "rgba(0, 0, 0, 0)");
+    }
+    await capture("synthetic-" + id + "-dashboard");
+    await connection.evaluate("document.querySelector('button[aria-label=设置]').click()");
+    await until(() => connection.evaluate("!!document.querySelector('form [name=recentLimit]')"),
+      "Settings did not reopen");
+  }
+  assert.equal(await connection.evaluate("document.querySelector('[name=recentLimit]').value"), "5");
+  await choose("cyber");
+  await connection.rpc("Emulation.setDeviceMetricsOverride", { width: 384, height: 740, deviceScaleFactor: 1, mobile: false });
+  try {
+    await until(() => connection.evaluate("document.querySelectorAll('.settings-group:not([hidden])').length === 9"),
+      "The narrow viewport did not restore all settings groups");
+    assert.equal(await connection.evaluate("getComputedStyle(document.querySelector('.skin-gallery')).gridTemplateColumns.split(' ').length"), 2);
+  } finally {
+    await connection.rpc("Emulation.clearDeviceMetricsOverride", {});
+  }
+  await field("textureEnabled", false);
+  assert.equal(await connection.evaluate("document.documentElement.dataset.texture"), "none");
+  await field("compact", true);
+  assert.equal(await connection.evaluate("document.documentElement.dataset.compact"), "true");
+
+  await connection.rpc("Emulation.setDeviceMetricsOverride", { width: 760, height: 740, deviceScaleFactor: 1, mobile: false });
+  try {
+    await until(() => connection.evaluate("matchMedia('(min-width: 620px)').matches && document.querySelectorAll('.settings-group:not([hidden])').length === 1"),
+      "The wider WebView2 viewport did not enable settings navigation");
+    assert.equal(await connection.evaluate("document.querySelector('[aria-current=true]').textContent"), "外观");
+    assert.equal(await connection.evaluate("getComputedStyle(document.querySelector('.settings-sidebar nav')).display"), "grid");
+    await capture("synthetic-appearance-settings");
+    await connection.evaluate(`(() => {
+      const search = document.querySelector('.settings-search');
+      search.value = '最近会话数量';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await connection.evaluate("document.querySelector('.settings-group:not([hidden])').id"), "settings-display");
+    assert.equal(await connection.evaluate("document.querySelector('[name=recentLimit]').value"), "5");
+    await connection.evaluate(`(() => {
+      const search = document.querySelector('.settings-search');
+      search.value = '';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await connection.rpc("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+    await field("followsSystem", true);
+    await field("lightSkin", "celadon");
+    await field("darkSkin", "midnight");
+    await until(async () => await skin() === "celadon", "Light mode did not select its configured skin");
+    await connection.rpc("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    await until(async () => await skin() === "midnight", "Dark mode did not select its configured skin");
+    await connection.evaluate("document.querySelector('[data-reset-appearance]').click()");
+    assert.equal(await skin(), "graphite");
+    assert.equal(await connection.evaluate("document.querySelector('[name=recentLimit]').value"), "5");
+    assert.equal(await connection.evaluate("document.documentElement.dataset.compact"), "false");
+    assert.equal(await connection.evaluate("document.documentElement.dataset.texture"), "grain");
+    await field("recentLimit", String(legacySettings.recentLimit));
+  } finally {
+    await connection.rpc("Emulation.setEmulatedMedia", { features: [] });
+    await connection.rpc("Emulation.clearDeviceMetricsOverride", {});
+  }
+  await choose("abyss");
+  await until(async () => (await connection.invoke("get_appearance")).skin === "abyss", "The selected skin was not persisted");
+  assert.deepEqual((await connection.invoke("get_dashboard")).settings, legacySettings);
+  report.push({ check: "11 skins, appearance-only persistence, settings search and draft", outcome: "passed" });
+}
+
+async function verifySettingsGeometry(connection, report) {
+  const geometry = async () => (await connection.invoke("test_lifecycle_status")).geometry;
+  const viewport = () => connection.evaluate("innerWidth");
+  const visible = () => connection.invoke("plugin:window|is_visible", { label: "main" });
+  const panels = () => connection.evaluate("Array.from(document.querySelectorAll('main.dashboard [data-panel]')).map(item => item.dataset.panel)");
+  const before = await panels();
+  const storedSkin = await connection.evaluate("document.documentElement.dataset.skin");
+  await connection.invoke("test_lifecycle_action", { action: "customize-panel" });
+  const original = await geometry();
+  assert(original, "Native geometry is unavailable");
+  const { bounds, work, scale } = original;
+  const width = bounds.right - bounds.left;
+  const frame = width - original.clientWidth;
+  const expected = Math.min(work.right - work.left, Math.max(width, Math.round(820 * scale) + frame));
+  const isRestored = async () => {
+    const state = await geometry();
+    return state && Object.entries(bounds).every(([key, value]) => value === state.bounds[key]);
+  };
+  const checkExpanded = async () => {
+    await until(() => connection.evaluate("!!document.querySelector('.settings form')"), "Settings did not load");
+    const current = await until(async () => {
+      const actual = await geometry();
+      return actual && Math.abs(actual.bounds.right - actual.bounds.left - expected) <= 1 && actual;
+    }, "The native panel did not temporarily expand to the work-area width");
+    assert(current.bounds.left >= work.left && current.bounds.top >= work.top &&
+      current.bounds.right <= work.right && current.bounds.bottom <= work.bottom);
+    const wide = (expected - frame) / scale >= 620;
+    await until(async () => (await viewport() >= 620) === wide &&
+      await connection.evaluate("getComputedStyle(document.querySelector('.settings-sidebar nav')).display") === (wide ? "grid" : "none"),
+    "The settings navigation did not respond to the actual panel width");
+  };
+
+  await connection.evaluate("document.querySelector('button[aria-label=设置]').click()");
+  await checkExpanded();
+  await connection.evaluate("document.querySelector('.settings .back').click()");
+  await until(isRestored, "Returning from settings did not restore the customized native geometry");
+  await connection.evaluate(`{
+    const settings = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true }));
+    settings();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    settings();
+  }`);
+  await checkExpanded();
+  await connection.evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+  await until(isRestored, "Returning from a rapid shortcut sequence did not restore the geometry");
+
+  await connection.invoke("test_lifecycle_action", { action: "open-settings" });
+  await checkExpanded();
+  await connection.evaluate("document.querySelector('button[aria-label=收起到托盘]').click()");
+  await until(async () => !await visible() && await isRestored(), "Hiding open settings did not restore native geometry");
+  await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+  await until(async () => await visible() && (await panels()).length > 0, "The restored panel did not reopen the dashboard");
+  assert.deepEqual(await panels(), before);
+  assert.equal(await connection.evaluate("document.documentElement.dataset.skin"), storedSkin);
+  assert.equal(await connection.invoke("get_active_platform"), "codex");
+  report.push({ check: "native settings window geometry and restoration", outcome: "passed", original, expandedWidth: expected });
+}
+
+async function verifyPanelMotion(connection, report) {
+  const visible = () => connection.invoke("plugin:window|is_visible", { label: "main" });
+  await connection.evaluate(`{
+    const app = document.querySelector('#app');
+    const animate = app.animate;
+    window.syntheticPanelDurations = [];
+    app.animate = function (frames, options) {
+      const result = animate.call(this, frames, options);
+      syntheticPanelDurations.push(result.effect.getTiming().duration);
+      return result;
+    };
+  }`);
+  const motion = value => connection.rpc("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value }],
+  });
+  async function cycle() {
+    await connection.evaluate("document.querySelector('button[aria-label=收起到托盘]').click()");
+    await until(async () => !await visible(), "The panel close control did not hide the native window");
+    await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+    await until(() => connection.evaluate("document.querySelector('#app').dataset.panelOpen === 'true' && !document.querySelector('#app').getAnimations().length"),
+      "The native window did not finish its popup animation");
+  }
+  try {
+    await motion("no-preference");
+    await cycle();
+    assert.deepEqual(await connection.evaluate("syntheticPanelDurations"), [120, 190]);
+    await motion("reduce");
+    await cycle();
+    assert.deepEqual(await connection.evaluate("syntheticPanelDurations"), [120, 190]);
+  } finally {
+    await connection.evaluate("delete document.querySelector('#app').animate; delete window.syntheticPanelDurations");
+    await connection.rpc("Emulation.setEmulatedMedia", { features: [] });
+  }
+  report.push({ check: "native popup and reduced motion", outcome: "passed" });
+}
+
 export async function verifyDashboard(connection, legacyBytes, report) {
   async function capture(name) {
     try {
@@ -155,9 +341,14 @@ export async function verifyDashboard(connection, legacyBytes, report) {
   report.push({ check: "WebView2 Box2D round trip", outcome: "passed", ...sand });
   console.log("PASS [hourglass] 5390 real grains, two taps and retired-session rejection.");
 
+  await connection.evaluate(`{
+    document.querySelector('.speed-filters [data-model="gpt-5.4-mini"]').click();
+    Array.from(document.querySelectorAll('.history-range button')).find(button => button.textContent === '近 30 天').click();
+  }`);
   await connection.evaluate("document.querySelector('button[aria-label=设置]')?.click()");
   await until(() => connection.evaluate("!!document.querySelector('form [name=recentLimit]')"),
     "Settings did not open");
+  await verifyAppearance(connection, initial.settings, capture, report);
   const roots = fixtureRoots();
   const fields = {
     theme: "dark", accentColor: "#3769a3", quotaPointer: "nib", quotaPointerPosition: "center",
@@ -223,6 +414,8 @@ export async function verifyDashboard(connection, legacyBytes, report) {
   console.log("PASS [dashboard] Six platform tabs, settings form, layout, Chinese paths, and live synthetic refresh.");
 
   await capture("synthetic-dashboard");
+  await verifySettingsGeometry(connection, report);
+  await verifyPanelMotion(connection, report);
 }
 
 export async function verifyRelaunch(connection) {
@@ -235,6 +428,9 @@ export async function verifyRelaunch(connection) {
   assert.equal(settings.theme, "dark");
   assert.equal(settings.quotaPointer, "nib");
   assert.equal(settings.zcodeHome, dataRoot("zcode"));
+  assert.equal((await connection.invoke("get_appearance")).skin, "abyss");
+  await until(() => connection.evaluate("document.documentElement.dataset.skin === 'abyss'"),
+    "The saved skin did not return after recreating the WebView");
   await selectPlatform(connection, "codex");
   await checkSavedLayout(connection);
 }

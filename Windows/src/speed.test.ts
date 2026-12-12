@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SpeedPoint, SpeedReport } from "./model";
-import { modelColor, speedChartScale, speedPath, speedSelection, speedTone, speedValue } from "./speed";
+import { modelColor, speedChartScale, speedPath, speedSelection, speedSeriesColors, speedTone, speedValue } from "./speed";
 
 const point = (endedAtMs: number, model: string, tokensPerSecond: number, durationMs = 1000, isSubagent = false): SpeedPoint => ({
   endedAtMs, model, tokensPerSecond, durationMs, outputTokens: tokensPerSecond * durationMs / 1000, isSubagent,
@@ -51,4 +51,13 @@ describe("speed panel data", () => {
     expect(speedPath([{ x: 0, y: 0 }, { x: 0, y: 8 }, { x: 3, y: 3 }]))
       .toBe("M0 0 C0 0 0 8 0 8 C1 8 2 4.666666666666667 3 3");
   });
+});
+it("uses the main skin line for one model and unique slots for simultaneous series", () => {
+  expect(speedSeriesColors(["Alpha"]).get("Alpha")).toBe("var(--speed-series-0, var(--accent))");
+  const models = Array.from({ length: 35 }, (_, index) => "Model " + index);
+  const colors = speedSeriesColors([...models, models[0]]);
+  expect(colors.size).toBe(models.length);
+  expect(new Set(colors.values()).size).toBe(models.length);
+  expect(new Set([...colors.values()].map(color => color.split(", ")[1])).size).toBe(models.length);
+  expect(colors).toEqual(speedSeriesColors(models.reverse()));
 });

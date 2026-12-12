@@ -3,6 +3,7 @@ import SwiftUI
 import TokenBarCore
 
 struct MemorySummarySection: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredHeight: CGFloat = 114
 
     let usage: MemoryUsageSnapshot?
@@ -18,25 +19,28 @@ struct MemorySummarySection: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Codex 记忆")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(self.skin.title(12))
+                    .skinSectionTitle()
                 Text("今日")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
                 Spacer()
                 Text(self.totals.total.compactCount)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(13))
                     .monospacedDigit()
                 Text("token")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .font(self.skin.body(9, weight: .semibold))
+                    .foregroundStyle(self.skin.tertiary)
             }
 
             HStack(spacing: 8) {
-                self.phaseSummary("阶段 1", usage: self.totals.phase1, color: self.accentColor)
-                self.phaseSummary("阶段 2", usage: self.totals.phase2, color: .blue)
+                self.phaseSummary("阶段 1", usage: self.totals.phase1,
+                    color: self.skin.isClassic ? self.accentColor : self.skin.input)
+                self.phaseSummary("阶段 2", usage: self.totals.phase2,
+                    color: self.skin.isClassic ? Color.blue : self.skin.output)
             }
 
             let combined = self.totals.combined
@@ -48,17 +52,17 @@ struct MemorySummarySection: View {
             }
 
             HStack(spacing: 5) {
-                Circle()
+                RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 3)
                     .fill(self.statusColor)
                     .frame(width: 6, height: 6)
                 Text(self.statusText)
                     .lineLimit(1)
                 Spacer()
                 Text("费用 —")
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(self.skin.tertiary)
             }
-            .font(.system(size: 9.5))
-            .foregroundStyle(.secondary)
+            .font(self.skin.body(9.5))
+            .foregroundStyle(self.skin.secondary)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -70,30 +74,32 @@ struct MemorySummarySection: View {
         color: Color) -> some View
     {
         HStack(spacing: 6) {
-            Capsule()
+            RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 1.5)
                 .fill(color.opacity(0.78))
                 .frame(width: 3, height: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(label)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(9.5))
+                    .foregroundStyle(self.skin.secondary)
                 Text(usage.total.compactCount)
-                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(11.5))
                     .monospacedDigit()
             }
             Spacer()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+        .dashboardInset(self.skin, radius: 6)
     }
 
     private func inlineMetric(_ label: String, _ value: Int64) -> some View {
         HStack(spacing: 3) {
-            Text(label).foregroundStyle(.secondary)
-            Text(value.compactCount).monospacedDigit()
+            Text(label).foregroundStyle(self.skin.secondary)
+            Text(value.compactCount)
+                .font(self.skin.dashboardMetric(9.5, weight: .regular, classicDesign: .default))
+                .monospacedDigit()
         }
-        .font(.system(size: 9.5))
+        .font(self.skin.body(9.5))
     }
 
     private var statusText: String {
@@ -113,13 +119,15 @@ struct MemorySummarySection: View {
     }
 
     private var statusColor: Color {
-        guard self.receiverState.isListening else { return .orange }
-        guard self.configurationState == .configured else { return .orange }
-        return self.usage?.lastReceivedAt == nil ? .orange : .green
+        let waiting = !self.receiverState.isListening || self.configurationState != .configured
+            || self.usage?.lastReceivedAt == nil
+        return waiting ? (self.skin.isClassic ? Color.orange : self.skin.warning)
+            : (self.skin.isClassic ? Color.green : self.skin.success)
     }
 }
 
 struct MemoryDetailView: View {
+    @Environment(\.tokenBarSkin) private var skin
     static let preferredWidth: CGFloat = 540
     static let preferredHeight: CGFloat = 560
 
@@ -158,28 +166,29 @@ struct MemoryDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Codex 记忆用量")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(self.skin.title(14))
+                    .skinSectionTitle()
                 Text("30 天")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
                 Spacer()
                 Text(self.rangeTotals.total.compactCount)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(15))
                     .monospacedDigit()
                 Text("token")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5))
+                    .foregroundStyle(self.skin.secondary)
             }
 
             ZStack {
                 self.chart
                 if self.rangeTotals.total == 0 {
                     Text(self.emptyStateText)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5))
+                        .foregroundStyle(self.skin.secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .dashboardPopup(self.skin, radius: 6)
                 }
             }
             .frame(height: 120)
@@ -187,14 +196,14 @@ struct MemoryDetailView: View {
             if let day = self.selectedDay {
                 HStack(alignment: .firstTextBaseline) {
                     Text(day.date)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(self.skin.dashboardMetric(12, classicDesign: .default))
                     Spacer()
                     Text(day.totals.total.compactCount)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(self.skin.dashboardMetric(12))
                         .monospacedDigit()
                     Text("token")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5))
+                        .foregroundStyle(self.skin.secondary)
                 }
             }
 
@@ -202,14 +211,14 @@ struct MemoryDetailView: View {
                 MemoryPhaseCard(
                     title: "阶段 1 · 提取",
                     usage: self.selectedTotals.phase1,
-                    color: self.accentColor)
+                    color: self.phase1Color)
                 MemoryPhaseCard(
                     title: "阶段 2 · 整合",
                     usage: self.selectedTotals.phase2,
-                    color: .blue)
+                    color: self.phase2Color)
             }
 
-            Divider()
+            DashboardSeparator()
 
             VStack(alignment: .leading, spacing: 7) {
                 self.statusRow("接收器", value: self.telemetry.receiverState.title)
@@ -231,11 +240,11 @@ struct MemoryDetailView: View {
                         value: "\(usage.observationCount.formatted()) 次观测 · SQLite")
                 }
             }
-            .font(.system(size: 10.5))
+            .font(self.skin.body(10.5))
 
             Text(self.footerText)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
+                .font(self.skin.body(9.5))
+                .foregroundStyle(self.skin.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if self.telemetry.configurationState.canInstall {
@@ -249,8 +258,8 @@ struct MemoryDetailView: View {
             }
             if let message = self.telemetry.configurationErrorMessage {
                 Text(message)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.red)
+                    .font(self.skin.body(9.5))
+                    .foregroundStyle(self.skin.isClassic ? .red : self.skin.danger)
             }
         }
         .padding(16)
@@ -275,35 +284,37 @@ struct MemoryDetailView: View {
                     y: .value("阶段 1", day.phase1.total))
                     .foregroundStyle(
                         day.id == self.selectedDay?.id
-                            ? self.accentColor
-                            : self.accentColor.opacity(0.34))
-                    .cornerRadius(2)
+                            ? self.phase1Color
+                            : self.phase1Color.opacity(self.skin.isClassic ? 0.34 : 0.59))
+                    .cornerRadius(self.skin.isClassic ? 2 : self.skin.barRadius)
                 BarMark(
                     x: .value("日期", Double(index)),
                     y: .value("阶段 2", day.phase2.total))
                     .foregroundStyle(
                         day.id == self.selectedDay?.id
-                            ? Color.blue
-                            : Color.blue.opacity(0.34))
-                    .cornerRadius(2)
+                            ? self.phase2Color
+                            : self.phase2Color.opacity(self.skin.isClassic ? 0.34 : 0.59))
+                    .cornerRadius(self.skin.isClassic ? 2 : self.skin.barRadius)
             }
 
             if let selectedIndex = self.selectedIndex {
                 RuleMark(x: .value("选中日期", Double(selectedIndex)))
-                    .foregroundStyle(self.accentColor.opacity(0.5))
+                    .foregroundStyle(self.phase1Color.opacity(0.5))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 2]))
             }
         }
+        .chartPlotStyle { $0.dashboardPlot(self.skin) }
         .chartXAxis {
             AxisMarks(values: ticks) { value in
-                AxisGridLine().foregroundStyle(Color.secondary.opacity(0.12))
-                AxisTick().foregroundStyle(Color.secondary.opacity(0.3))
+                AxisGridLine().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.12) : self.skin.grid)
+                AxisTick().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.3) : self.skin.axis.opacity(0.5))
                 AxisValueLabel {
                     if let rawIndex = value.as(Double.self) {
                         let index = Int(rawIndex.rounded())
                         if self.days.indices.contains(index) {
                             Text(self.days[index].date.shortDateLabel)
-                                .font(.system(size: 9))
+                                .font(self.skin.dashboardMetric(9, weight: .regular, classicDesign: .default))
+                                .foregroundStyle(self.skin.axis)
                                 .offset(x: index == self.days.count - 1 ? -14 : 0)
                         }
                     }
@@ -312,10 +323,12 @@ struct MemoryDetailView: View {
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
-                AxisGridLine().foregroundStyle(Color.secondary.opacity(0.12))
+                AxisGridLine().foregroundStyle(self.skin.isClassic ? Color.secondary.opacity(0.12) : self.skin.grid)
                 AxisValueLabel {
                     if let tokens = value.as(Int64.self) {
-                        Text(tokens.compactCount).font(.system(size: 9))
+                        Text(tokens.compactCount)
+                            .font(self.skin.dashboardMetric(9, weight: .regular, classicDesign: .default))
+                            .foregroundStyle(self.skin.axis)
                     }
                 }
             }
@@ -347,6 +360,9 @@ struct MemoryDetailView: View {
         .transaction { $0.animation = nil }
     }
 
+    private var phase1Color: Color { self.skin.isClassic ? self.accentColor : self.skin.input }
+    private var phase2Color: Color { self.skin.isClassic ? Color.blue : self.skin.output }
+
     private var selectedIndex: Int? {
         guard let selectedDay else { return nil }
         return self.days.firstIndex(where: { $0.id == selectedDay.id })
@@ -362,7 +378,7 @@ struct MemoryDetailView: View {
 
     private func statusRow(_ label: String, value: String) -> some View {
         HStack {
-            Text(label).foregroundStyle(.secondary)
+            Text(label).foregroundStyle(self.skin.secondary)
             Spacer()
             Text(value).lineLimit(1)
         }
@@ -393,6 +409,7 @@ struct MemoryDetailView: View {
 }
 
 private struct MemoryPhaseCard: View {
+    @Environment(\.tokenBarSkin) private var skin
     let title: String
     let usage: MemoryPhaseUsage
     let color: Color
@@ -400,13 +417,14 @@ private struct MemoryPhaseCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Circle().fill(self.color).frame(width: 7, height: 7)
+                RoundedRectangle(cornerRadius: self.skin.usesSquareLegend ? 0 : 3.5)
+                    .fill(self.color).frame(width: 7, height: 7)
                 Text(self.title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(self.skin.body(11, weight: .semibold))
                     .lineLimit(1)
                 Spacer()
                 Text(self.usage.total.compactCount)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(self.skin.dashboardMetric(12))
                     .monospacedDigit()
             }
             self.row("输入", self.usage.input)
@@ -417,16 +435,18 @@ private struct MemoryPhaseCard: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity)
-        .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        .dashboardInset(self.skin, radius: 8)
     }
 
     private func row(_ label: String, _ value: Int64) -> some View {
         HStack {
-            Text(label).foregroundStyle(.secondary)
+            Text(label).foregroundStyle(self.skin.secondary)
             Spacer()
-            Text(value.compactCount).monospacedDigit()
+            Text(value.compactCount)
+                .font(self.skin.dashboardMetric(10.5, weight: .regular, classicDesign: .default))
+                .monospacedDigit()
         }
-        .font(.system(size: 10.5))
+        .font(self.skin.body(10.5))
     }
 }
 

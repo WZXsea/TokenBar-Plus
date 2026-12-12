@@ -75,7 +75,8 @@ function ring(radius: number, width: number, color: string, from = 0, amount = 1
 
 function paletteDate(date: string) {
   const days = Math.trunc(Date.parse(date + "T00:00:00Z") / 86_400_000);
-  return colors[(days % colors.length + colors.length) % colors.length] ?? colors[0];
+  const index = (days % colors.length + colors.length) % colors.length;
+  return "var(--series-" + index + ", " + (colors[index] ?? colors[0]) + ")";
 }
 
 function balance(label: string, window: QuotaWindow, kind: "weekly" | "session", now: number) {

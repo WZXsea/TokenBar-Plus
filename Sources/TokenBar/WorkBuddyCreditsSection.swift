@@ -12,6 +12,7 @@ struct WorkBuddyCreditsSection: View {
     let onConnect: (() -> Void)?
     let onToggle: () -> Void
 
+    @Environment(\.tokenBarSkin) private var skin
     @State private var showsSources = false
     @State private var shakeToken = 0
 
@@ -40,7 +41,7 @@ struct WorkBuddyCreditsSection: View {
                 }
                 if let expiry = Self.nextExpiry(in: credits), let date = expiry.expiresAt {
                     Label(Self.name(of: expiry) + " · 最近到期 " + date.compactQuotaTimeText, systemImage: "clock")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .font(self.skin.body(10)).foregroundStyle(self.labelColor)
                         .lineLimit(1).frame(height: Self.expiryHeight)
                 }
                 WorkBuddyDailyChargesSection(days: self.dailyCharges, asOf: credits.ledger?.asOf,
@@ -51,13 +52,14 @@ struct WorkBuddyCreditsSection: View {
                         let ordered = credits.groups.filter { $0.remaining > 0 } + credits.groups.filter { $0.remaining == 0 }
                         ForEach(ordered.indices, id: \.self) { index in
                             let group = ordered[index]
-                            self.detail(group, color: sources.first { $0.name == Self.name(of: group) }?.color)
+                            let sourceName = WorkBuddySandSource.sourceName(group.name)
+                            self.detail(group, color: sources.first { $0.name == sourceName }?.color)
                         }
                     }
                 }
             } else {
                 Text(self.state.isRefreshing ? "正在获取积分余额…" : "积分快照待获取")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    .font(self.skin.body(10.5)).foregroundStyle(self.labelColor)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, Self.verticalInset)
@@ -65,7 +67,7 @@ struct WorkBuddyCreditsSection: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            Text("积分用量").font(.system(size: 12, weight: .semibold))
+            Text("积分用量").font(self.skin.title(12)).skinSectionTitle()
             if let plan = QuotaPlanBadgePresentation(snapshot: self.state.value) {
                 QuotaPlanBadge(presentation: plan).frame(height: 14)
             }
@@ -73,14 +75,15 @@ struct WorkBuddyCreditsSection: View {
             if let error = self.state.errorMessage {
                 let login = error == WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription
                 if let date = self.state.value?.updatedAt {
-                    Text("上次采样 " + date.compactQuotaTimeText).foregroundStyle(.secondary)
+                    Text("上次采样 " + date.compactQuotaTimeText).foregroundStyle(self.labelColor)
                 }
                 Text(login ? "待连接" : "刷新失败")
-                    .foregroundStyle(login ? Color.secondary : .orange).help(error)
+                    .foregroundStyle(login ? self.labelColor : (self.skin.isClassic ? .orange : self.skin.warning))
+                    .help(error)
             } else if self.state.isRefreshing {
                 ProgressView().controlSize(.mini)
             } else if let date = self.state.value?.updatedAt {
-                Text("采样于 " + date.compactQuotaTimeText).foregroundStyle(.secondary)
+                Text("采样于 " + date.compactQuotaTimeText).foregroundStyle(self.labelColor)
             }
             if let onConnect, !self.state.isRefreshing,
                self.state.value?.accountCredits == nil || self.state.errorMessage != nil {
@@ -88,7 +91,7 @@ struct WorkBuddyCreditsSection: View {
                     .foregroundStyle(.tint)
             }
         }
-        .font(.system(size: 10))
+        .font(self.skin.body(10))
     }
 
     private static func gaugeHeight(for sources: [WorkBuddySandSource]) -> CGFloat {
@@ -124,7 +127,7 @@ struct WorkBuddyCreditsSection: View {
                             showsSources: showParts, isStale: stale)
                         if !sources.isEmpty {
                             Image(systemName: showParts ? "chevron.left" : "chevron.right")
-                                .font(.system(size: 8, weight: .medium)).foregroundStyle(.secondary)
+                                .font(.system(size: 8, weight: .medium)).foregroundStyle(self.labelColor)
                                 .offset(y: showParts ? 0 : (faceHeight - 28) / 2)
                         }
                     }
@@ -141,11 +144,15 @@ struct WorkBuddyCreditsSection: View {
                 Spacer(minLength: 3)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(today?.coverage == .partial ? "今日消耗（部分）" : "今日消耗")
-                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .font(self.skin.body(10.5)).foregroundStyle(self.labelColor)
                     Spacer(minLength: 2)
                     WorkBuddyNumberText(value: today.map(WorkBuddyDailyChargesSection.amountText) ?? "—",
                                         size: 18, weight: .medium, design: .rounded)
-                    if today?.amount != nil { Text("积分").font(.system(size: 10)).foregroundStyle(.secondary) }
+                        .foregroundStyle(self.skin.isClassic ? Color.primary
+                            : (today?.amount == nil ? self.labelColor : self.skin.cost))
+                    if today?.amount != nil {
+                        Text("积分").font(self.skin.body(10)).foregroundStyle(self.labelColor)
+                    }
                 }
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
                 .accessibilityElement(children: .combine)
@@ -165,7 +172,7 @@ struct WorkBuddyCreditsSection: View {
 
     private var disclosure: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider()
+            WorkBuddyCreditsRule()
             Button(action: self.onToggle) {
                 HStack(spacing: 5) {
                     Image(systemName: self.expanded ? "chevron.down" : "chevron.right")
@@ -175,7 +182,7 @@ struct WorkBuddyCreditsSection: View {
                 }
                 .frame(maxHeight: .infinity).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 10.5))
+            .buttonStyle(.plain).foregroundStyle(self.labelColor).font(self.skin.body(10.5))
             .accessibilityValue(self.expanded ? "已展开" : "已折叠")
         }
         .frame(height: Self.disclosureHeight)
@@ -183,21 +190,23 @@ struct WorkBuddyCreditsSection: View {
 
     private func detail(_ group: WorkBuddyCreditGroup, color: Color?) -> some View {
         HStack(spacing: 7) {
-            Circle().fill(color ?? Color.secondary.opacity(0.4)).frame(width: 5, height: 5)
+            WorkBuddySandSwatch(color: color ?? self.labelColor.opacity(0.4))
             VStack(alignment: .leading, spacing: 2) {
                 Text(Self.name(of: group)).lineLimit(1)
                 if let date = group.expiresAt {
                     Text([group.dateLabel, date.compactQuotaTimeText].compactMap { $0 }.joined(separator: " "))
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        .font(self.skin.body(9.5)).foregroundStyle(self.labelColor)
                 }
             }
             Spacer()
             WorkBuddyNumberText(value: Self.points(group.remaining), size: 10.5)
         }
-        .font(.system(size: 10.5))
-        .foregroundStyle(group.remaining == 0 ? Color.secondary : .primary)
+        .font(self.skin.body(10.5))
+        .foregroundStyle(group.remaining == 0 ? self.labelColor : (self.skin.isClassic ? .primary : self.skin.primary))
         .frame(height: Self.rowHeight(group)).accessibilityElement(children: .combine)
     }
+
+    private var labelColor: Color { self.skin.isClassic ? .secondary : self.skin.secondary }
 
     fileprivate static func points(_ value: Double) -> String {
         if value > 0, value < 0.01 { return "<0.01" }
@@ -231,15 +240,17 @@ struct WorkBuddyDailyChargesSection: View {
     let timeZone: TimeZone
     var accentColor: Color = .accentColor
 
+    @Environment(\.tokenBarSkin) private var skin
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider().frame(height: 1)
+            WorkBuddyCreditsRule().frame(height: 1)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    Text("近 7 天积分消耗").font(.system(size: 11, weight: .medium))
+                    Text("近 7 天积分消耗").font(self.skin.title(11, weight: .medium))
                     Spacer()
                     Text("官网账单 · " + self.timeZoneName)
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        .font(self.skin.body(9.5)).foregroundStyle(self.labelColor)
                         .help("按统计时区划分日期：" + self.timeZoneName)
                 }
                 .frame(height: 15)
@@ -258,7 +269,7 @@ struct WorkBuddyDailyChargesSection: View {
                         Text(coverageText).fixedSize()
                     }
                 }
-                .font(.system(size: 9)).foregroundStyle(.secondary).monospacedDigit()
+                .font(self.skin.body(9)).foregroundStyle(self.labelColor).monospacedDigit()
                 .frame(height: 13)
             }
             .lineLimit(1).minimumScaleFactor(0.8)
@@ -309,18 +320,59 @@ struct WorkBuddyDailyChargesSection: View {
         let label = (isToday ? "今天 " : "") + date
         let detail = day.amount == nil ? "缺少账单记录" : amount + " 积分"
         let description = label + "，" + detail + (day.coverage == .partial ? "，仅覆盖部分时段" : "")
+        let selectedInk = isToday && !self.skin.isClassic && !self.skin.usesUnderline ? self.skin.onSelected : nil
+        let dateInk = !self.skin.isClassic && day.coverage == .partial ? self.skin.warning : self.labelColor
+        let amountInk = day.amount == nil ? self.labelColor : (self.skin.isClassic ? .primary : self.skin.primary)
         return VStack(spacing: 2) {
             Text(date + (day.coverage == .partial ? "*" : ""))
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(self.skin.body(9.5))
+                .foregroundStyle(selectedInk ?? dateInk)
             WorkBuddyNumberText(value: amount, size: 11, weight: .medium)
-                .foregroundStyle(day.amount == nil ? Color.secondary : .primary)
+                .foregroundStyle(selectedInk ?? amountInk)
         }
         .monospacedDigit()
         .padding(.horizontal, 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isToday ? self.accentColor.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 4))
+        .background {
+            if isToday {
+                self.currentDayHighlight
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description)
         .help(description)
+    }
+
+    private var labelColor: Color { self.skin.isClassic ? .secondary : self.skin.secondary }
+
+    @ViewBuilder
+    private var currentDayHighlight: some View {
+        if self.skin.isClassic {
+            RoundedRectangle(cornerRadius: 4).fill(self.accentColor.opacity(0.10))
+        } else if self.skin.usesUnderline {
+            Rectangle().fill(self.skin.surface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(self.skin.accent).frame(height: max(1, self.skin.borderWidth))
+                }
+        } else {
+            TokenBarSkinShape(skin: self.skin, radius: min(4, self.skin.controlRadius))
+                .fill(self.skin.selected)
+                .overlay {
+                    TokenBarSkinShape(skin: self.skin, radius: min(4, self.skin.controlRadius))
+                        .strokeBorder(self.skin.accent.opacity(0.55), lineWidth: max(0.5, self.skin.borderWidth))
+                }
+        }
+    }
+}
+
+private struct WorkBuddyCreditsRule: View {
+    @Environment(\.tokenBarSkin) private var skin
+
+    var body: some View {
+        if self.skin.isClassic {
+            Divider()
+        } else {
+            Rectangle().fill(self.skin.divider).frame(height: 1)
+        }
     }
 }

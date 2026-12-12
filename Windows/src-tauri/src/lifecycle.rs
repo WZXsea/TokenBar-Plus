@@ -4,12 +4,159 @@ use crate::{
     AppState,
 };
 use serde_json::json;
-use std::sync::{atomic::Ordering, Arc};
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder};
+use std::sync::{atomic::Ordering, Arc, Mutex};
+use tauri::{
+    window::Monitor, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder,
+};
 
 fn constrained(work: Rect, width: i32, height: i32, ratio: f64) -> (i32, i32) {
     let scale = |v: i32, limit: i32| ((v as f64 * ratio).round() as i32).clamp(1, limit.max(1));
     (scale(width, work.width()), scale(height, work.height()))
+}
+
+fn work_area(monitor: &Monitor) -> Rect {
+    let area = monitor.work_area();
+    Rect {
+        left: area.position.x,
+        top: area.position.y,
+        right: area.position.x + area.size.width as i32,
+        bottom: area.position.y + area.size.height as i32,
+    }
+}
+
+fn bounds_at(window: &WebviewWindow) -> tauri::Result<Rect> {
+    let position = window.outer_position()?;
+    let size = window.outer_size()?;
+    Ok(Rect {
+        left: position.x,
+        top: position.y,
+        right: position.x + size.width as i32,
+        bottom: position.y + size.height as i32,
+    })
+}
+
+fn clamped_bounds(work: Rect, prior: Rect, width: i32, height: i32) -> Rect {
+    let width = width.clamp(1, work.width().max(1));
+    let height = height.clamp(1, work.height().max(1));
+    let left = prior
+        .left
+        .clamp(work.left, (work.right - width).max(work.left));
+    let top = prior
+        .top
+        .clamp(work.top, (work.bottom - height).max(work.top));
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn settings_bounds(work: Rect, prior: Rect, scale: f64, frame_width: i32) -> Rect {
+    let width = ((820.0 * scale).round() as i32 + frame_width).max(prior.width());
+    clamped_bounds(work, prior, width, prior.height())
+}
+
+fn apply_bounds(window: &WebviewWindow, target: Rect) -> tauri::Result<()> {
+    let prior = bounds_at(window)?;
+    let reposition = || -> tauri::Result<()> {
+        if prior.left != target.left || prior.top != target.top {
+            window.set_position(PhysicalPosition::new(target.left, target.top))?;
+        }
+        Ok(())
+    };
+    let resize = || -> tauri::Result<()> {
+        let before = bounds_at(window)?;
+        if before.width() != target.width() || before.height() != target.height() {
+            let inner = window.inner_size()?;
+            let width =
+                (target.width() - (before.width() - inner.width as i32).max(0)).max(1) as u32;
+            let height =
+                (target.height() - (before.height() - inner.height as i32).max(0)).max(1) as u32;
+            window.set_size(PhysicalSize::new(width, height))?;
+        }
+        Ok(())
+    };
+    if target.width() <= prior.width() {
+        resize()?;
+    }
+    reposition()?;
+    resize()?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct SettingsWindowBounds(Mutex<Option<Rect>>);
+
+impl SettingsWindowBounds {
+    pub fn expand(&self, window: &WebviewWindow) -> tauri::Result<()> {
+        let expanded = self.0.lock().unwrap().is_some();
+        if expanded || !window.is_visible()? || window.is_maximized()? {
+            return Ok(());
+        }
+        let Some(monitor) = window.current_monitor()? else {
+            return Ok(());
+        };
+        let work = work_area(&monitor);
+        if work.width() <= 0 || work.height() <= 0 {
+            return Ok(());
+        }
+        let prior = bounds_at(window)?;
+        let frame_width = (prior.width() - window.inner_size()?.width as i32).max(0);
+        let target = settings_bounds(work, prior, monitor.scale_factor(), frame_width);
+        if target != prior {
+            *self.0.lock().unwrap() = Some(prior);
+            if let Err(error) = apply_bounds(window, target) {
+                let _ = self.restore(window);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore(&self, window: &WebviewWindow) -> tauri::Result<()> {
+        let Some(prior) = self.0.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let restored = (|| {
+            let original_monitor = window.monitor_from_point(
+                prior.left as f64 + prior.width() as f64 / 2.0,
+                prior.top as f64 + prior.height() as f64 / 2.0,
+            )?;
+            let monitor = match original_monitor {
+                Some(monitor) => Some(monitor),
+                None => window.current_monitor()?,
+            };
+            if let Some(monitor) = monitor {
+                let work = work_area(&monitor);
+                let target = clamped_bounds(work, prior, prior.width(), prior.height());
+                if window.is_maximized()? {
+                    window.unmaximize()?;
+                }
+                apply_bounds(window, target)?;
+            }
+            Ok(())
+        })();
+        if restored.is_err() {
+            *self.0.lock().unwrap() = Some(prior);
+        }
+        restored
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[cfg(all(windows, feature = "ui-test"))]
+pub fn test_geometry(window: &WebviewWindow) -> Option<serde_json::Value> {
+    let monitor = window.current_monitor().ok()??;
+    Some(json!({
+        "bounds": bounds_at(window).ok()?,
+        "work": work_area(&monitor),
+        "clientWidth": window.inner_size().ok()?.width,
+        "scale": monitor.scale_factor()
+    }))
 }
 
 /// Use the destination monitor's work area and scale. A centered 760-point
@@ -25,13 +172,7 @@ pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<
     let Some(monitor) = monitor else {
         return Ok(());
     };
-    let area = monitor.work_area();
-    let work = Rect {
-        left: area.position.x,
-        top: area.position.y,
-        right: area.position.x + area.size.width as i32,
-        bottom: area.position.y + area.size.height as i32,
-    };
+    let work = work_area(&monitor);
     if work.width() <= 0 || work.height() <= 0 {
         return Ok(());
     }
@@ -84,6 +225,47 @@ mod tests {
             bottom: 768,
         };
         assert_eq!(panel_position(anchor, work, 576, 720), (-576, 0));
+    }
+
+    #[test]
+    fn settings_expand_inward_and_adapt_to_small_or_scaled_screens() {
+        let work = Rect {
+            left: -1600,
+            top: 30,
+            right: 0,
+            bottom: 900,
+        };
+        let right = Rect {
+            left: -400,
+            top: 140,
+            right: -16,
+            bottom: 790,
+        };
+        let expected = Rect {
+            left: -1230,
+            top: 140,
+            right: 0,
+            bottom: 790,
+        };
+        assert_eq!(settings_bounds(work, right, 1.5, 0), expected);
+        let narrow = Rect { left: -500, ..work };
+        assert_eq!(
+            settings_bounds(narrow, right, 1.0, 0),
+            Rect {
+                left: -500,
+                ..expected
+            }
+        );
+        let custom = Rect {
+            left: -1500,
+            right: -570,
+            ..right
+        };
+        assert_eq!(settings_bounds(work, custom, 1.0, 0), custom);
+        assert_eq!(
+            clamped_bounds(work, right, right.width(), right.height()),
+            right
+        );
     }
 }
 

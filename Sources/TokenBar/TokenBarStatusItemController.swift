@@ -56,6 +56,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private let statusItem: NSStatusItem
     private let rootMenu = TokenBarMenu()
     private let quotaPresentation = QuotaMenuPresentation()
+    private let filterStore = DashboardFilterStore()
     private var statusLabelLayout: StatusLabelLayout?
     private var statusBarContents: [StatusBarPlatformContent] = []
     private var statusSpeedExpiryTask: Task<Void, Never>?
@@ -105,6 +106,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private var isRootMenuOpen = false
     private var startupTask: Task<Void, Never>?
     private var shortcutMonitor: MenuTrackingShortcutMonitor?
+    private var systemAppearanceObserver: NSKeyValueObservation?
     private var syncSettingsSignature: SyncSettingsSignature
     private var monitorsCodexMemory: Bool
 
@@ -154,6 +156,13 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.observeModel()
         self.observeScope()
         self.observeSettings()
+        self.observeAppearance()
+        self.systemAppearanceObserver = NSApp?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyMenuSkin(self.rootMenu, includingChildren: true)
+            }
+        }
         self.observeUnreadTasks()
     }
 
@@ -185,6 +194,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     }
 
     func tearDown() {
+        self.systemAppearanceObserver = nil
         self.statusSpeedCarousel.stop()
         self.statusSpeedExpiryTask?.cancel()
         self.statusSpeedExpiryTask = nil
@@ -203,7 +213,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        defer { self.applyMenuSkin(menu) }
         if menu === self.rootMenu {
+            self.rootMenu.entrance.begin()
             let requestedScope = self.nextMenuScopeOverride ?? self.scopeForCurrentStatusClick()
             self.nextMenuScopeOverride = nil
             if let requestedScope {
@@ -232,8 +244,10 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        self.applyMenuSkin(menu)
         if menu === self.rootMenu {
             self.isRootMenuOpen = true
+            self.rootMenu.entrance.schedule(in: self.rootMenu)
             self.quotaPresentation.openedAt = Date()
             self.statusSpeedCarousel.menuIsOpen = true
             self.installShortcutMonitor()
@@ -260,6 +274,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         }
         self.highlightedRows.removeValue(forKey: menuID)?.setMenuHighlighted(false)
         if menu === self.rootMenu {
+            self.rootMenu.entrance.end()
             self.isRootMenuOpen = false
             self.quotaPresentation.openedAt = nil
             self.quotaPresentation.workBuddyDetailsExpanded = false
@@ -593,9 +608,55 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         }
     }
 
-    private func observeSettings() {
+    func presentDashboard() {
+        self.nextMenuScopeOverride = self.model.scope
+        self.statusItem.button?.performClick(nil)
+    }
+
+    private func observeAppearance() {
         withObservationTracking {
             _ = self.settings.theme
+            _ = self.settings.appearance
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.observeAppearance()
+                self.applyMenuSkin(self.rootMenu, includingChildren: true)
+            }
+        }
+    }
+
+    private func applyMenuSkin(_ menu: NSMenu, includingChildren: Bool = false) {
+        let skin = TokenBarSkinStyle.current(settings: self.settings)
+        let native = skin.isClassic && skin.glassOpacity == 0
+        let appearance = skin.isClassic ? nil : NSAppearance(named: skin.isDark ? .darkAqua : .aqua)
+        if menu.appearance != appearance { menu.appearance = appearance }
+        for item in menu.items {
+            if native, let label = item.view as? SkinMenuLabel, label.isRule == false {
+                item.view = nil
+            } else if !native && item.view == nil && !item.isSeparatorItem {
+                let width = menu.minimumWidth > 0 ? menu.minimumWidth : Self.menuWidth
+                item.view = SkinMenuLabel(item: item, role: item.isSectionHeader ? .heading : .action,
+                                          width: width, skin: skin)
+            }
+            (item.view as? any TokenBarSkinRow)?.applySkin(skin)
+            if includingChildren, let submenu = item.submenu {
+                self.applyMenuSkin(submenu, includingChildren: true)
+            }
+        }
+    }
+
+    private func menuRule(width: CGFloat = 384) -> NSMenuItem {
+        let skin = TokenBarSkinStyle.current(settings: self.settings)
+        if skin.isClassic && skin.glassOpacity == 0 { return .separator() }
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.view = SkinMenuLabel(item: item, role: .rule, width: width, skin: skin)
+        return item
+    }
+
+    private func observeSettings() {
+        withObservationTracking {
             _ = self.settings.recentSessionCount
             _ = self.settings.refreshInterval
             _ = self.settings.statisticsTimeZone
@@ -795,6 +856,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 height: headerHeight,
                 alignment: .top)
         let headerHost = FixedMenuHostingView(
+            settings: self.settings, role: .header,
             rootView: AnyView(header),
             width: Self.menuWidth,
             height: headerHeight)
@@ -809,7 +871,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             self.addDashboardSection(section, accentColor: accentColor)
         }
         self.updateSummaryHeights(for: self.model.scope)
-        self.rootMenu.addItem(.separator())
+        self.rootMenu.addItem(self.menuRule())
 
         let refresh = NSMenuItem(title: "立即刷新", action: nil, keyEquivalent: "")
         let refreshView = PersistentMenuActionRowView(
@@ -839,6 +901,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         quit.target = self
         quit.keyEquivalentModifierMask = [.command]
         self.rootMenu.addItem(quit)
+        self.applyMenuSkin(self.rootMenu)
     }
 
     private static func sectionIdentifier(_ section: TokenBarDashboardSection) -> NSUserInterfaceItemIdentifier {
@@ -860,6 +923,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 model: self.model,
                 usesWeekdayWeeklyPacing: self.settings.usesWeekdayWeeklyPacing,
                 accentColor: accentColor,
+                filterStore: self.filterStore,
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
                 onConnectWorkBuddy: section == .quota ? { [weak self] in self?.connectWorkBuddy() } : nil,
@@ -867,6 +931,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 onWorkBuddyDetailsChanged: { [weak self] in self?.updateOverviewHeight() })
                 .frame(width: Self.menuWidth, alignment: .top)
             let host = FixedMenuHostingView(
+                settings: self.settings, role: .dashboard(section),
                 rootView: AnyView(content),
                 width: Self.menuWidth,
                 height: height)
@@ -885,7 +950,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         case .memory:
             self.addMemorySection(accentColor: accentColor)
         case .recentSessions:
-            self.rootMenu.addItem(.separator())
+            self.rootMenu.addItem(self.menuRule())
             let header = NSMenuItem.sectionHeader(title: section.displayName)
             header.identifier = Self.sectionIdentifier(section)
             self.rootMenu.addItem(header)
@@ -895,6 +960,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
     private func addResetCreditsItem() {
         let host = FixedMenuHostingView(
+            settings: self.settings, role: .row,
             rootView: AnyView(EmptyView()),
             width: Self.menuWidth,
             height: ResetCreditsMenuRowView.preferredHeight)
@@ -926,9 +992,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         guard self.resetCreditsContext != context || item.submenu == nil else { return }
         self.resetCreditsContext = context
         item.representedObject = snapshot
-        self.resetCreditsHost?.rootView = AnyView(
+        self.resetCreditsHost?.setContent(AnyView(
             ResetCreditsMenuRowView(snapshot: snapshot)
-                .allowsHitTesting(false))
+                .allowsHitTesting(false)))
         item.submenu = self.makeResetCreditsDetailMenu(
             snapshot: snapshot,
             sampledAt: quota.updatedAt,
@@ -950,7 +1016,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             title: "额外重置 · \(ResetCreditsDetailPresentation.countText(snapshot))",
             content: ResetCreditsDetailHeaderView(snapshot: snapshot),
             height: ResetCreditsDetailHeaderView.preferredHeight(for: snapshot)))
-        menu.addItem(.separator())
+        menu.addItem(self.menuRule(width: ResetCreditsDetailView.preferredWidth))
         if snapshot.credits.isEmpty {
             menu.addItem(self.resetCreditsDetailItem(
                 title: ResetCreditsDetailPresentation.emptyText(snapshot),
@@ -968,7 +1034,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 menu.addItem(entry)
             }
         }
-        menu.addItem(.separator())
+        menu.addItem(self.menuRule(width: ResetCreditsDetailView.preferredWidth))
         menu.addItem(self.resetCreditsDetailItem(
             title: "采样：\(ResetCreditsDetailPresentation.timestampText(sampledAt))",
             content: ResetCreditsDetailFooterView(sampledAt: sampledAt),
@@ -984,6 +1050,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
         item.view = FixedMenuHostingView(
+            settings: self.settings, role: .detail,
             rootView: AnyView(content.allowsHitTesting(false)),
             width: ResetCreditsDetailView.preferredWidth,
             height: height)
@@ -994,9 +1061,11 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let activityHeight = ActivitySummarySection.preferredHeight + 1
         let activity = MenuActivitySummaryView(
             model: self.model,
+            filterStore: self.filterStore,
             accentColor: accentColor)
         .frame(width: Self.menuWidth, height: activityHeight, alignment: .top)
         let activityHost = FixedMenuHostingView(
+            settings: self.settings, role: .dashboard(.activity),
             rootView: AnyView(activity),
             width: Self.menuWidth,
             height: activityHeight)
@@ -1022,6 +1091,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 .allowsHitTesting(false)
                 .frame(width: Self.menuWidth, height: memoryHeight, alignment: .top)
             let memoryHost = FixedMenuHostingView(
+                settings: self.settings, role: .dashboard(.memory),
                 rootView: AnyView(memory),
                 width: Self.menuWidth,
                 height: memoryHeight)
@@ -1096,6 +1166,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 height: ActivityDetailView.preferredHeight,
                 alignment: .topLeading)
         let host = FixedMenuHostingView(
+            settings: self.settings, role: .detail,
             rootView: AnyView(detail),
             width: ActivityDetailView.preferredWidth,
             height: ActivityDetailView.preferredHeight)
@@ -1201,6 +1272,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 height: MemoryDetailView.preferredHeight,
                 alignment: .topLeading)
         let host = FixedMenuHostingView(
+            settings: self.settings, role: .detail,
             rootView: AnyView(detail),
             width: MemoryDetailView.preferredWidth,
             height: MemoryDetailView.preferredHeight)
@@ -1231,7 +1303,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             keyEquivalent: "")
         item.target = self
         item.isEnabled = true
-        item.view = TokenMenuRowView(width: Self.menuWidth, compact: true)
+        let row = TokenMenuRowView(width: Self.menuWidth, compact: true)
+        row.applySkin(TokenBarSkinStyle.current(settings: self.settings))
+        item.view = row
         item.submenu = self.makeSessionSubmenu(title: "会话")
         return item
     }
@@ -1364,6 +1438,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let overflowCount = max(0, projection.ids.count - projection.collapsedLimit)
         self.sessionExpansionItem?.isHidden = overflowCount == 0
         self.sessionExpansionItem?.title = "更多会话（\(overflowCount)）"
+        (self.sessionExpansionItem?.view as? SkinMenuLabel)?.refreshLabel()
+        (self.sessionEmptyItem?.view as? SkinMenuLabel)?.refreshLabel()
     }
 
     private var availableSessionDates: [String] {
@@ -1464,6 +1540,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         let emptyTitle = self.activitySessionEmptyTitle(scope: scope)
         if self.activitySessionEmptyItem?.title != emptyTitle {
             self.activitySessionEmptyItem?.title = emptyTitle
+            (self.activitySessionEmptyItem?.view as? SkinMenuLabel)?.refreshLabel()
         }
         self.activitySessionEmptyItem?.toolTip = self.selectedSessionHistoryError
         if self.activitySessionEmptyItem?.isHidden != hasSessions {
@@ -1633,6 +1710,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.rootMenu
     }
 
+    var filtersForTesting: DashboardFilters { self.filterStore[self.model.scope] }
+
     func rebuildRootMenuForTesting() {
         self.rebuildRootMenu()
     }
@@ -1718,7 +1797,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
             systemSymbolName: "doc.on.doc",
             accessibilityDescription: nil)
         menu.addItem(copySession)
-        menu.addItem(.separator())
+        menu.addItem(self.menuRule(width: menu.minimumWidth))
 
         let requests = session.requests.sorted {
             if $0.endedAtMs != $1.endedAtMs {
@@ -2033,18 +2112,42 @@ private extension Date {
     }
 }
 
-private final class FixedMenuHostingView: NSHostingView<AnyView> {
+private final class FixedMenuHostingView: NSHostingView<AnyView>, TokenBarSkinRow {
     private var fixedSize: NSSize
+    private var normalHeight: CGFloat
+    private let presentation: MenuSkinPresentation
+    private let role: SkinRowRole
+    private var skin: TokenBarSkinStyle { self.presentation.value }
 
-    init(rootView: AnyView, width: CGFloat, height: CGFloat) {
+    init(settings: TokenBarSettings, role: SkinRowRole, rootView: AnyView, width: CGFloat, height: CGFloat) {
+        let presentation = MenuSkinPresentation(value: .current(settings: settings))
+        self.presentation = presentation
+        self.role = role
+        self.normalHeight = height
         self.fixedSize = NSSize(width: width, height: height)
-        super.init(rootView: rootView)
+        super.init(rootView: AnyView(LiveMenuContent(presentation: presentation, role: role, content: rootView)))
         self.frame = NSRect(origin: .zero, size: self.fixedSize)
+        self.autoresizingMask = [.width]
+        self.updateHeight(height)
     }
 
-    required init(rootView: AnyView) {
-        self.fixedSize = .zero
-        super.init(rootView: rootView)
+    @available(*, unavailable)
+    required init(rootView: AnyView) { fatalError("Specify a menu row role") }
+
+    func setContent(_ content: AnyView) {
+        self.rootView = AnyView(LiveMenuContent(presentation: self.presentation, role: self.role, content: content))
+    }
+
+    func applySkin(_ skin: TokenBarSkinStyle) {
+        guard self.skin != skin else { return }
+        self.presentation.value = skin
+        self.updateHeight(self.normalHeight)
+        self.needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        self.tokenBarMenuAttachmentChanged()
     }
 
     @available(*, unavailable)
@@ -2052,13 +2155,21 @@ private final class FixedMenuHostingView: NSHostingView<AnyView> {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var allowsVibrancy: Bool { true }
+    override var allowsVibrancy: Bool { self.skin.isClassic }
 
     override var intrinsicContentSize: NSSize {
         self.fixedSize
     }
 
-    func updateHeight(_ height: CGFloat) {
+    func updateHeight(_ normalHeight: CGFloat) {
+        self.normalHeight = normalHeight
+        let height: CGFloat
+        switch self.role {
+        case .header, .dashboard:
+            height = max(0, normalHeight - (self.skin.compact && normalHeight >= 40 ? 4 : 0))
+        default:
+            height = normalHeight
+        }
         guard self.fixedSize.height != height else { return }
         self.fixedSize.height = height
         self.setFrameSize(self.fixedSize)
@@ -2071,17 +2182,19 @@ private final class FixedMenuHostingView: NSHostingView<AnyView> {
 
 private struct MenuActivitySummaryView: View {
     @Bindable var model: DashboardModel
+    let filterStore: DashboardFilterStore
     let accentColor: Color
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider().padding(.horizontal, 12)
+            DashboardSeparator().padding(.horizontal, 12)
             ActivitySummarySection(
                 state: self.model.visibleActivity,
                 accentColor: self.accentColor,
                 showsChevron: true,
                 model: self.model,
-                platform: self.model.scope.platform)
+                platform: self.model.scope.platform,
+                filters: self.filterStore[self.model.scope])
         }
     }
 }
@@ -2093,7 +2206,7 @@ private struct MenuMemorySummaryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider().padding(.horizontal, 12)
+            DashboardSeparator().padding(.horizontal, 12)
             MemorySummarySection(
                 usage: self.model.visibleActivitySnapshot?.memoryUsage,
                 receiverState: self.telemetry.receiverState,

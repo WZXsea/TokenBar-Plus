@@ -23,7 +23,7 @@ let package = Package(
         .target(
             name: "TokenBarCore",
             dependencies: [],
-            resources: [.process("Portal")],
+            resources: [.process("Portal"), .process("Themes")],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency"),
             ]),

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activity;
+mod appearance;
 mod diagnostics;
 mod lifecycle;
 #[cfg(all(windows, feature = "ui-test", not(debug_assertions)))]
@@ -83,6 +84,7 @@ struct AppState {
     settings_requested: AtomicBool,
     exiting: AtomicBool,
     panel_creation: Mutex<()>,
+    settings_bounds: lifecycle::SettingsWindowBounds,
     taskbar: taskbar::Controller,
     panel_platform: std::sync::Mutex<String>,
     dir: PathBuf,
@@ -116,6 +118,9 @@ fn show_panel(
     window: &tauri::WebviewWindow,
     anchor: Option<taskbar::Rect>,
 ) {
+    if anchor.is_some() {
+        restore_panel_bounds(app, window);
+    }
     let _ = lifecycle::fit_panel(window, anchor);
     let shown = window.show().is_ok();
     let _ = window.set_focus();
@@ -126,9 +131,58 @@ fn show_panel(
     }
 }
 
+fn restore_panel_bounds(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if let Err(error) = state(app).settings_bounds.restore(window) {
+        diagnostics::record(
+            "settings-bounds-restore-failed",
+            serde_json::json!({"error":error.to_string()}),
+        );
+    }
+}
+
 fn panel_closed(app: &tauri::AppHandle) {
     state(app).sand.clear();
+    if let Some(window) = app.get_webview_window("main") {
+        restore_panel_bounds(app, &window);
+    }
     let _ = app.emit_to("main", "panel-closed", ());
+}
+
+async fn panel_action(
+    window: tauri::WebviewWindow,
+    action: impl FnOnce(&tauri::WebviewWindow) -> tauri::Result<()> + Send + 'static,
+) -> Result<(), String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let panel = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = reply.send(action(&panel).map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    result.await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn set_settings_window(window: tauri::WebviewWindow, open: bool) -> Result<(), String> {
+    panel_action(window, move |panel| {
+        let state = state(panel.app_handle());
+        if open {
+            state.settings_bounds.expand(panel)
+        } else {
+            state.settings_bounds.restore(panel)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn hide_panel(window: tauri::WebviewWindow) -> Result<(), String> {
+    panel_action(window, |panel| {
+        panel.hide()?;
+        panel_closed(panel.app_handle());
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -599,7 +653,7 @@ fn find_antigravity_binary() -> Option<PathBuf> {
 }
 
 fn main() {
-    diagnostics::init();
+    let previously_launched = diagnostics::init();
     macro_rules! command_handler {
         ($($extra:path),*) => {
             tauri::generate_handler![
@@ -607,8 +661,10 @@ fn main() {
                 workbuddy::portal::connect_workbuddy, workbuddy::portal::refresh_workbuddy, workbuddy::portal::disconnect_workbuddy,
                 queries::get_year_history, queries::price_quote, queries::check_for_updates, queries::open_release,
                 queries::open_update_asset, consume_settings_request,
+                set_settings_window, hide_panel,
                 request_detail, copy_text, open_session,
-                get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope
+                get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope,
+                appearance::get_appearance, appearance::save_appearance
                 $(,$extra)*
             ]
         };
@@ -645,7 +701,7 @@ fn main() {
             }
             handler(invoke)
         })
-        .setup(|app| {
+        .setup(move |app| {
             // A redirected or just-created Windows profile may not yet have a
             // shell known-folder mapping. Use its explicit per-user data root.
             let dir = app.path().app_local_data_dir().or_else(|err| {
@@ -657,6 +713,8 @@ fn main() {
             })?;
             std::fs::create_dir_all(&dir)?;
             settings::migrate_from_packaged_peer(&dir);
+            let previously_launched = previously_launched && app.config().identifier == "com.wuruoye.tokenbar.windows";
+            app.manage(appearance::Store::open(&dir, previously_launched));
             let (mut settings, error) = match settings::load(&dir) {
                 Ok(settings) => (settings, None),
                 Err(error) => (settings::Settings::default(), Some(error)),
@@ -729,6 +787,7 @@ fn main() {
                 settings_requested: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
                 panel_creation: Mutex::new(()),
+                settings_bounds: lifecycle::SettingsWindowBounds::default(),
                 taskbar: taskbar::Controller::new(),
                 panel_platform: std::sync::Mutex::new("codex".into()),
                 dir,
@@ -825,6 +884,7 @@ fn main() {
                 }
                 tauri::WindowEvent::Destroyed => {
                     state(window.app_handle()).sand.clear();
+                    state(window.app_handle()).settings_bounds.clear();
                     diagnostics::record(
                         "panel-destroyed",
                         serde_json::json!({"label":window.label()}),
@@ -891,6 +951,14 @@ async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<
             .ok_or("missing panel")?
             .close()
             .map_err(|e| e.to_string()),
+        "customize-panel" => {
+            let window = app.get_webview_window("main").ok_or("missing panel")?;
+            panel_action(window, |panel| {
+                panel.set_size(tauri::LogicalSize::new(480.0, 620.0))?;
+                lifecycle::fit_panel(panel, None)
+            })
+            .await
+        }
         "quit" => {
             lifecycle::quit(&app);
             Ok(())
@@ -902,7 +970,9 @@ async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<
 #[cfg(all(windows, feature = "ui-test"))]
 #[tauri::command]
 fn test_lifecycle_status(app: tauri::AppHandle) -> serde_json::Value {
-    serde_json::json!({"pid":std::process::id(),"panelExists":app.get_webview_window("main").is_some(),
+    let panel = app.get_webview_window("main");
+    serde_json::json!({"pid":std::process::id(),"panelExists":panel.is_some(),
+        "geometry":panel.as_ref().and_then(lifecycle::test_geometry),
         "sand":state(&app).sand.counters(),
         "trayExists":app.tray_by_id("tokenbar").is_some(),"taskbar":state(&app).taskbar.status()})
 }

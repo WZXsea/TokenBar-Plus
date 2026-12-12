@@ -14,7 +14,11 @@ import { sectionEditor } from "./layout-settings";
 import { pricingEditor } from "./pricing-settings";
 import { createWorkBuddyPanel } from "./workbuddy-view";
 import { yearHistoryDelay, yearHistoryKey, type YearHistoryKey, type YearHistoryResult } from "./year-history";
+import { defaultAppearance, paintSkin, readAppearance, resolvedSkin, type Appearance, type LegacyTheme } from "./appearance";
+import { appearanceSettings } from "./appearance-settings";
+import { organizeSettings } from "./settings-navigation";
 import "./style.css";
+import "./skins.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let data: Dashboard | undefined;
@@ -42,6 +46,55 @@ const speed = createSpeedPanel();
 let creditsPanel: ReturnType<typeof createWorkBuddyPanel> | undefined;
 let panelOpen = false;
 let panelLifecycleEvent = false;
+let panelMotion: Animation | undefined;
+let panelClosing = false;
+let skinMotion: Animation | undefined;
+const darkMode = matchMedia("(prefers-color-scheme: dark)");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let appearance: Readonly<Appearance> = defaultAppearance;
+let appearanceSave = Promise.resolve();
+let paintedAppearance = "";
+let appearancePage: ReturnType<typeof appearanceSettings> | undefined;
+let settingsNavigation: ReturnType<typeof organizeSettings> | undefined;
+let settingsDraft: HTMLElement | undefined;
+let settingsWindow = Promise.resolve();
+let taskbarStatusRequest = 0;
+
+function fitSettingsWindow(open: boolean) {
+  settingsWindow = settingsWindow.then(async () => {
+    if ((view === "settings") === open) await invoke("set_settings_window", { open });
+  }).catch(notify);
+}
+
+function classicAppearance(): { theme: LegacyTheme; accent?: string } {
+  const theme = data?.settings.theme;
+  return { theme: theme === "dark" || theme === "light" ? theme : "system", accent: data?.settings.accentColor };
+}
+function updateAppearance(animate = false) {
+  const skin = resolvedSkin(appearance, darkMode.matches);
+  const classic = classicAppearance();
+  const next = JSON.stringify([skin.id, appearance.textureEnabled, appearance.compact, classic]);
+  if (next === paintedAppearance) return false;
+  const priorSkin = document.documentElement.dataset.skin;
+  paintedAppearance = next;
+  paintSkin(document.documentElement, skin, appearance.textureEnabled, classic.theme, classic.accent);
+  document.documentElement.dataset.compact = String(appearance.compact);
+  appearancePage?.update();
+  if (animate && panelOpen && priorSkin !== skin.id && !reducedMotion.matches && !document.hidden) {
+    skinMotion?.cancel();
+    skinMotion = app.animate([{ opacity: .88 }, { opacity: 1 }], { duration: 175, easing: "ease-out" });
+  }
+  return true;
+}
+function changeAppearance(next: Appearance) {
+  appearance = next;
+  if (!updateAppearance(true)) appearancePage?.update();
+  appearanceSave = appearanceSave.then(() => invoke<void>("save_appearance", { preferences: next })).catch(notify);
+}
+
+darkMode.addEventListener("change", () => updateAppearance(true));
+reducedMotion.addEventListener("change", () => { panelMotion?.cancel(); skinMotion?.cancel(); });
+window.addEventListener("resize", () => settingsNavigation?.update());
 
 function statisticsTimeZone(): string {
   return data?.settings.statisticsTimeZone === "local" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC";
@@ -343,7 +396,20 @@ function releaseSummary(release: NonNullable<Dashboard["update"]>, showNotes: bo
   return notice;
 }
 
+async function refreshTaskbarStatus() {
+  const field = app.querySelector<HTMLElement>("[data-taskbar-status]");
+  if (!field) return;
+  const request = ++taskbarStatusRequest;
+  const status = await invoke<{ message: string }>("get_taskbar_status")
+    .catch(() => ({ message: "任务栏状态暂时不可用" }));
+  if (request === taskbarStatusRequest && field.isConnected) field.textContent = status.message;
+}
+
 function updateSettingsStatus() {
+  for (const key of ["syncStatus", "memoryStatus"] as const) {
+    const field = app.querySelector<HTMLElement>(`[data-setting-status="${key}"]`);
+    if (field && data && field.textContent !== data[key]) field.textContent = data[key];
+  }
   const status = app.querySelector<HTMLElement>("[data-update-status]");
   if (!status) return;
   const message = data?.updateStatus ?? "";
@@ -630,6 +696,7 @@ function requestRow(session: Session, request: Request): HTMLElement {
 }
 
 function settingsView(): HTMLElement {
+  if (settingsDraft) return settingsDraft;
   const main = el("main", "content settings");
   main.append(button("‹ 返回面板", () => { view = "dashboard"; render(); }, "back"),
     el("h1", "", "设置"));
@@ -646,10 +713,11 @@ function settingsView(): HTMLElement {
   const controls = new Map<keyof Settings, HTMLInputElement | HTMLSelectElement>();
   function settingsGroup(key: string, title: string, openByDefault = false) {
     const details = el("details", "settings-group");
+    details.id = key;
+    details.dataset.category = key;
     const summary = el("summary", "dash-summary");
     summary.append(el("h2", "", title));
     details.open = sectionOpen.get(key) ?? openByDefault;
-    details.addEventListener("toggle", () => { sectionOpen.set(key, details.open); });
     const fields = el("div", "settings-fields");
     details.append(summary, fields);
     form.append(details);
@@ -685,8 +753,13 @@ function settingsView(): HTMLElement {
     if (!values.includes(current)) options.push([String(current), "自定义 · " + text(current)]);
     return options;
   }
-  let group = settingsGroup("settings-display", "显示与刷新", true);
-  field("theme", "主题", "select", [["system", "跟随系统"], ["dark", "深色"], ["light", "浅色"]]);
+  let group = settingsGroup("settings-appearance", "外观");
+  appearancePage = appearanceSettings(() => appearance, changeAppearance, () => darkMode.matches, classicAppearance);
+  group.append(appearancePage.content);
+  field("theme", "经典皮肤的明暗", "select", [["system", "跟随系统"], ["dark", "深色"], ["light", "浅色"]]);
+  field("accentColor", "经典皮肤的强调色", "color");
+
+  group = settingsGroup("settings-display", "显示与刷新", true);
   field("statisticsTimeZone", "统计时区", "select", [["utc", "UTC"], ["local", "本地时区"]]);
   field("refreshSeconds", "活动刷新间隔", "select", choices([1, 2, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600],
     settings.refreshSeconds, value => value % 60 === 0 ? value / 60 + " 分钟" : value + " 秒"));
@@ -694,8 +767,7 @@ function settingsView(): HTMLElement {
   field("usesWeekdayWeeklyPacing", "按工作日推进周额度基准", "checkbox");
   field("autostart", "登录 Windows 后在托盘启动", "checkbox");
 
-  group = settingsGroup("settings-layout", "面板布局与外观");
-  field("accentColor", "主题色", "color");
+  group = settingsGroup("settings-layout", "面板布局");
   field("quotaPointer", "额度指针", "select", [["swallow", "折纸燕"], ["nib", "钢笔尖"]]);
   field("quotaPointerPosition", "指针位置", "select", [["orbit", "沿外环"], ["center", "从圆心出发"]]);
   field("quotaLineStyle", "指针线条", "select", [["thin", "细线"], ["thick", "粗线"]]);
@@ -735,10 +807,8 @@ function settingsView(): HTMLElement {
   field("taskbarRotateModels", "轮播速率模型", "checkbox");
   group.append(el("p", "muted small", "使用默认指标时，WorkBuddy 显示剩余积分与最近生成速率。点击任务栏平台可展开或收起面板。"));
   const taskbarStatus = el("p", "muted small", "正在检查任务栏…");
+  taskbarStatus.dataset.taskbarStatus = "";
   group.append(taskbarStatus);
-  void invoke<{ message: string }>("get_taskbar_status").then(status => {
-    if (taskbarStatus.isConnected) taskbarStatus.textContent = status.message;
-  }).catch(() => { if (taskbarStatus.isConnected) taskbarStatus.textContent = "任务栏状态暂时不可用"; });
 
   group = settingsGroup("settings-sync", "多设备同步");
   field("syncEnabled", "同步脱敏后的活动统计", "checkbox");
@@ -748,8 +818,9 @@ function settingsView(): HTMLElement {
   const tokenInput = el("input"); tokenInput.type = "password";
   tokenInput.autocomplete = "new-password"; tokenInput.placeholder = "留空保留已保存的令牌";
   tokenLabel.append(el("span", "", "设备访问令牌"), tokenInput);
-  group.append(tokenLabel, el("p", "muted small", "同步服务接收脱敏后的活动统计。访问令牌由 Windows DPAPI 加密保存。"),
-    el("p", "muted small", data.syncStatus));
+  const syncStatus = el("p", "muted small", data.syncStatus);
+  syncStatus.dataset.settingStatus = "syncStatus";
+  group.append(tokenLabel, el("p", "muted small", "同步服务接收脱敏后的活动统计。访问令牌由 Windows DPAPI 加密保存。"), syncStatus);
 
   group = settingsGroup("settings-pricing", "自定义价格");
   const pricing = pricingEditor(settings.customPricing ?? [], data.snapshot?.pricingModels ?? []);
@@ -757,8 +828,9 @@ function settingsView(): HTMLElement {
 
   group = settingsGroup("settings-memory", "Codex 记忆用量");
   field("memoryEnabled", "接收本机记忆用量指标", "checkbox");
-  group.append(el("p", "muted small", "在 Codex 配置 OTLP/HTTP JSON 指标导出，接收地址为 http://127.0.0.1:4318/v1/metrics。"),
-    el("p", "muted small", data.memoryStatus));
+  const memoryStatus = el("p", "muted small", data.memoryStatus);
+  memoryStatus.dataset.settingStatus = "memoryStatus";
+  group.append(el("p", "muted small", "在 Codex 配置 OTLP/HTTP JSON 指标导出，接收地址为 http://127.0.0.1:4318/v1/metrics。"), memoryStatus);
   group = settingsGroup("settings-updates", "软件更新");
   field("checkForUpdates", "自动检查更新", "checkbox");
   const check = button("检查更新", async () => {
@@ -774,18 +846,20 @@ function settingsView(): HTMLElement {
   group.append(check, updateStatus, updateRelease);
 
   const save = el("button", "primary", "保存设置"); save.type = "submit";
-  form.append(save);
+  const navigation = organizeSettings(form, sectionOpen);
+  form.querySelector(".settings-pages")!.append(save);
+  settingsNavigation = navigation;
   form.addEventListener("submit", async event => {
     event.preventDefault();
     validateRows();
     if (!bottom.validity.valid) {
-      bottom.closest("details")!.open = true;
+      navigation.reveal(bottom.closest("details")!);
       bottom.reportValidity();
       return;
     }
     const customPricing = pricing.collect();
     if (!customPricing) {
-      pricing.content.closest("details")!.open = true;
+      navigation.reveal(pricing.content.closest("details")!);
       pricing.collect();
       return;
     }
@@ -800,6 +874,9 @@ function settingsView(): HTMLElement {
       }
       await invoke("save_settings", { settings: submitted, syncToken: tokenInput.value || null });
       tokenInput.value = "";
+      settingsDraft = undefined;
+      settingsNavigation = undefined;
+      appearancePage = undefined;
       view = "dashboard"; render(); notify("设置已保存");
     } catch (error) {
       notify(error);
@@ -808,6 +885,7 @@ function settingsView(): HTMLElement {
     }
   });
   main.append(form);
+  settingsDraft = main;
   return main;
 }
 
@@ -858,13 +936,11 @@ function reconcilePanels(main: HTMLElement, panels: HTMLElement[]) {
 function render() {
   stopYearReload();
   if (!enabledPlatforms(data?.settings).includes(platform)) platform = "codex";
-  document.documentElement.dataset.theme = data?.settings.theme ?? "system";
+  updateAppearance();
   document.documentElement.dataset.provider = platform;
-  const accent = data?.settings.accentColor;
-  if (accent && /^#[a-f0-9]{6}$/i.test(accent)) document.documentElement.style.setProperty("--accent", accent);
-  else document.documentElement.style.removeProperty("--accent");
   const current = app.querySelector("main");
   const changingPage = renderedView !== view || view !== "settings" && renderedPlatform !== platform || !current;
+  if ((renderedView === "settings") !== (view === "settings")) fitSettingsWindow(view === "settings");
   if (changingPage && current && renderedView && renderedPlatform) {
     scrollPositions.set(renderedView + ":" + renderedPlatform, current.scrollTop);
   }
@@ -881,6 +957,7 @@ function render() {
     const main = view === "settings" ? settingsView() : view === "session" ? sessionView() : sessionsView();
     current?.remove();
     app.insertBefore(main, footer);
+    if (view === "settings") void refreshTaskbarStatus();
   }
   if (changingPage) {
     const next = app.querySelector("main");
@@ -900,6 +977,7 @@ function render() {
 function update(next: Dashboard) {
   dashboardGeneration++;
   data = next;
+  updateAppearance();
   allDevices = next.settings.syncEnabled && (next.settings.syncAllDevices ?? true);
   if (view === "dashboard" || view === "settings" && !app.querySelector("form")) render();
   else {
@@ -916,17 +994,58 @@ window.addEventListener("keydown", event => {
   }
 });
 async function hidePanel() {
-  await getCurrentWindow().hide();
-  panelLifecycleEvent = true;
-  setPanelOpen(false);
+  if (!reducedMotion.matches && panelOpen && !document.hidden) {
+    panelMotion?.cancel();
+    const closing = app.animate([
+      { opacity: 1, transform: "translateY(0)" },
+      { opacity: 0, transform: "translateY(5px)" },
+    ], { duration: 120, easing: "ease-in", fill: "forwards" });
+    panelMotion = closing;
+    panelClosing = true;
+    await closing.finished.catch(() => {});
+    if (panelMotion !== closing) return;
+  }
+  try {
+    await invoke("hide_panel");
+    panelLifecycleEvent = true;
+    panelHidden();
+  } finally {
+    if (panelClosing) {
+      panelMotion?.cancel();
+      panelClosing = false;
+    }
+  }
 }
 function setPanelOpen(open: boolean) {
+  const needsEntry = !panelOpen || panelClosing;
   panelOpen = open;
-  if (!open) stopYearReload();
+  app.dataset.panelOpen = String(open);
+  if (panelClosing) {
+    panelMotion?.cancel();
+    panelMotion = undefined;
+    panelClosing = false;
+  }
+  if (!open) {
+    panelMotion?.cancel();
+    panelMotion = undefined;
+    skinMotion?.cancel();
+    stopYearReload();
+  } else if (needsEntry && !reducedMotion.matches) {
+    panelMotion = app.animate([
+      { opacity: 0, transform: "translateY(7px)" },
+      { opacity: 1, transform: "translateY(0)" },
+    ], { duration: 190, easing: "cubic-bezier(.2,.75,.25,1)" });
+  }
   creditsPanel?.setOpen(open && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
+}
+function panelHidden() {
+  setPanelOpen(false);
+  if (view === "settings") { view = "dashboard"; render(); }
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    panelMotion?.cancel();
+    skinMotion?.cancel();
     stopYearReload();
     creditsPanel?.setOpen(false);
   } else {
@@ -935,8 +1054,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => setPanelOpen(false));
-render();
 async function start() {
+  appearance = await invoke<unknown>("get_appearance").then(readAppearance).catch(error => {
+    notify(error);
+    return defaultAppearance;
+  });
+  render();
+
   async function consumeSettingsRequest() {
     if (await invoke<boolean>("consume_settings_request") && view !== "settings") {
       view = "settings";
@@ -955,7 +1079,7 @@ async function start() {
   }
   await listen("panel-closed", () => {
     panelLifecycleEvent = true;
-    setPanelOpen(false);
+    panelHidden();
   });
   await listen("panel-opened", async () => {
     panelLifecycleEvent = true;

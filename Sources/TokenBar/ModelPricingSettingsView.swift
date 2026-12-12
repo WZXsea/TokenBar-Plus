@@ -6,6 +6,7 @@ struct ModelPricingSettingsView: View {
     @Bindable private var store: ModelPricingStore
     let quoteService: (any ModelPriceQuoting)?
     let observedModels: [ObservedPricingModel]
+    let preferredSize: CGSize
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ModelPricingDraft()
@@ -18,11 +19,13 @@ struct ModelPricingSettingsView: View {
     init(
         store: ModelPricingStore,
         quoteService: (any ModelPriceQuoting)? = nil,
-        observedModels: [ObservedPricingModel] = [])
+        observedModels: [ObservedPricingModel] = [],
+        preferredSize: CGSize = CGSize(width: 620, height: 660))
     {
         self.store = store
         self.quoteService = quoteService
         self.observedModels = observedModels
+        self.preferredSize = preferredSize
     }
 
     var body: some View {
@@ -72,7 +75,7 @@ struct ModelPricingSettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 620, height: 660)
+        .frame(width: self.preferredSize.width, height: self.preferredSize.height)
         .onDisappear {
             self.invalidateQuote()
         }

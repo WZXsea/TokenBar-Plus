@@ -856,7 +856,11 @@ private struct DemoMemoryCounter {
 
 @MainActor
 enum DemoPreviewRenderer {
-    static func render(model: DashboardModel, path: String) throws {
+    private static var isDark: Bool {
+        ProcessInfo.processInfo.environment["TOKENBAR_DEMO_COLOR_SCHEME"] == "dark"
+    }
+
+    static func render(model: DashboardModel, path: String, skinID: TokenBarSkinID? = nil) throws {
         if let rawScope = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_SCOPE"],
            let scope = DashboardScope(rawValue: rawScope)
         {
@@ -897,7 +901,9 @@ enum DemoPreviewRenderer {
             showsZCode: showsZCode,
             showsWorkBuddy: showsWorkBuddy,
             sections: sections, workBuddyDetailsExpanded: quotaPresentation.workBuddyDetailsExpanded)
-        let scheme: ColorScheme = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_COLOR_SCHEME"] == "dark" ? .dark : .light
+        let skin = TokenBarSkinStyle(id: skinID ?? TokenBarSettings.shared.appearance.skin,
+                                     systemDark: self.isDark, preferences: TokenBarSettings.shared.appearance,
+                                     classicAccent: .purple)
         let content = DashboardSummaryView(
             model: model,
             showsClaude: showsClaude,
@@ -910,8 +916,8 @@ enum DemoPreviewRenderer {
             sections: sections,
             onConnectWorkBuddy: {}, quotaPresentation: quotaPresentation)
             .frame(width: 384, height: height, alignment: .top)
-            .background(scheme == .dark ? Color(nsColor: .darkGray) : Color.white)
-            .environment(\.colorScheme, scheme)
+            .background(skin.isClassic ? (self.isDark ? Color(nsColor: .darkGray) : Color.white) : skin.background)
+            .tokenBarSkin(skin)
         let host = NSHostingView(rootView: content)
         host.frame = NSRect(x: 0, y: 0, width: 384, height: height)
         let canvas = DemoRowPreviewCanvas(frame: host.bounds)
@@ -980,6 +986,7 @@ enum DemoPreviewRenderer {
         })
         var rowY = canvas.bounds.height
         for row in rows {
+            row.applySkin(.init(settings: .shared, systemDark: self.isDark))
             rowY -= row.frame.height
             row.frame.origin.y = rowY
             canvas.addSubview(row)
@@ -1088,6 +1095,7 @@ enum DemoPreviewRenderer {
 
     static func renderRequestDetail(path: String) throws {
         let view = RequestDetailMenuView()
+        view.applySkin(.init(settings: .shared, systemDark: self.isDark))
         view.show(
             prompt: """
             Build a compact menu bar dashboard.
@@ -1104,7 +1112,7 @@ enum DemoPreviewRenderer {
         try self.render(view: canvas, scale: 2, path: path)
     }
 
-    static func renderSettings(path: String) throws {
+    static func renderSettings(path: String, page: SettingsPage = .general, size: CGSize = .init(width: 860, height: 650)) throws {
         let activitySync = ActivitySyncController(
             settings: .shared,
             credentials: DemoActivitySyncCredentialStore())
@@ -1112,14 +1120,21 @@ enum DemoPreviewRenderer {
         let content = TokenBarSettingsView(
             settings: .shared,
             loginItem: loginItem,
-            activitySync: activitySync)
+            activitySync: activitySync,
+            initialPage: page)
             .background(Color(nsColor: .windowBackgroundColor))
-            .environment(\.colorScheme, .light)
+            .environment(\.colorScheme, self.isDark ? .dark : .light)
         let host = NSHostingView(rootView: content)
-        host.frame = NSRect(x: 0, y: 0, width: 480, height: 820)
+        host.frame = NSRect(origin: .zero, size: size)
         let canvas = DemoRowPreviewCanvas(frame: host.bounds)
         host.frame = canvas.bounds
         canvas.addSubview(host)
+        let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered,
+                              defer: false, screen: NSScreen.main)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: self.isDark ? .darkAqua : .aqua)
+        window.contentView = canvas
+        defer { window.close() }
         try self.render(view: canvas, scale: 2, path: path)
     }
 
@@ -1240,7 +1255,7 @@ private final class DemoRowPreviewCanvas: NSView {
     }
 }
 
-private struct DemoActivitySyncCredentialStore: ActivitySyncCredentialStoring {
+struct DemoActivitySyncCredentialStore: ActivitySyncCredentialStoring {
     func loadToken() throws -> String? { "demo-token" }
     func saveToken(_: String?) throws {}
 }
