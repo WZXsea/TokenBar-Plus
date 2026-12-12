@@ -1,5 +1,8 @@
 mod parser;
 
+#[cfg(test)]
+mod lineage_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -30,7 +33,6 @@ pub fn parse_local_codex_messages(
 ) -> Result<Vec<UnifiedMessage>, String> {
     let paths = discover_codex_files(&options)?;
     let mut messages = Vec::new();
-    let mut seen_dedup_keys = HashSet::new();
     let cache = ParseCache::open(options.home_dir.as_deref());
 
     let parsed_files = paths
@@ -60,17 +62,11 @@ pub fn parse_local_codex_messages(
             let mut message = UnifiedMessage::from(message);
             message.session_path = Some(path_text.clone());
             message.refresh_derived_fields();
-            if message
-                .dedup_key
-                .as_ref()
-                .is_some_and(|key| !seen_dedup_keys.insert(key.clone()))
-            {
-                continue;
-            }
             messages.push(message);
         }
     }
 
+    retain_original_reports(&mut messages, &identities);
     assign_subagent_messages_to_root_sessions(
         &mut messages,
         identities,
@@ -245,6 +241,8 @@ struct CodexSessionIdentity {
     physical_id: String,
     upstream_id: String,
     subagent_parent_id: Option<String>,
+    // User forks can replay old turns without belonging to the parent's UI group.
+    user_fork_parent_id: Option<String>,
     started_at_ms: Option<i64>,
 }
 
@@ -280,11 +278,9 @@ fn read_codex_session_identity(path: &Path) -> Result<Option<CodexSessionIdentit
             .and_then(|spawn| spawn.get("parent_thread_id"))
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty());
-        let legacy_parent = (payload.get("thread_source").and_then(Value::as_str)
-            == Some("subagent"))
-        .then(|| payload.get("forked_from_id").and_then(Value::as_str))
-        .flatten()
-        .filter(|id| !id.is_empty());
+        let fork = payload.get("forked_from_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        let is_subagent = structured_parent.is_some()
+            || payload.get("thread_source").and_then(Value::as_str) == Some("subagent");
         return Ok(Some(CodexSessionIdentity {
             physical_id: path
                 .file_stem()
@@ -292,7 +288,8 @@ fn read_codex_session_identity(path: &Path) -> Result<Option<CodexSessionIdentit
                 .unwrap_or("unknown")
                 .to_string(),
             upstream_id: upstream_id.to_string(),
-            subagent_parent_id: structured_parent.or(legacy_parent).map(str::to_string),
+            subagent_parent_id: structured_parent.or(fork.filter(|_| is_subagent)).map(str::to_owned),
+            user_fork_parent_id: fork.filter(|_| !is_subagent).map(str::to_owned),
             started_at_ms,
         }));
     }
@@ -308,82 +305,245 @@ fn codex_timestamp_ms(value: &Value) -> Option<i64> {
     })
 }
 
+/// Replayed turns may be present in any descendant, and a copy can sort before
+/// the original. Prefer the shallowest owner without reordering other reports.
+fn retain_original_reports(messages: &mut Vec<UnifiedMessage>, identities: &[CodexSessionIdentity]) {
+    let parents = identities
+        .iter()
+        .filter_map(|id| {
+            let parent = id.subagent_parent_id.as_deref().or(id.user_fork_parent_id.as_deref())?;
+            Some((id.upstream_id.as_str(), parent))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut scopes = HashMap::new();
+    let mut resolved = HashMap::new();
+    let mut path = Vec::new();
+    for id in identities {
+        let lineage = resolve_lineage(&id.upstream_id, &parents, &mut resolved, &mut path);
+        scopes.insert(
+            id.physical_id.as_str(),
+            (lineage.root.unwrap_or(&id.upstream_id), lineage.depth),
+        );
+    }
+    let mut owners = HashMap::<_, (usize, usize)>::new();
+    let mut keep = vec![true; messages.len()];
+    for (index, message) in messages.iter().enumerate() {
+        let Some(key) = message.dedup_key.as_deref() else {
+            continue;
+        };
+        let (scope, depth) = scopes
+            .get(message.session_id.as_str())
+            .copied()
+            .unwrap_or((&message.session_id, 0));
+        owners.entry((scope, key))
+            .and_modify(|owner| {
+                if depth < owner.0 {
+                    keep[owner.1] = false;
+                    *owner = (depth, index);
+                } else {
+                    keep[index] = false;
+                }
+            })
+            .or_insert((depth, index));
+    }
+    let mut decisions = keep.into_iter();
+    messages.retain(|_| decisions.next().unwrap());
+}
+
 /// Resolve explicit Codex subagent lineage after replay filtering and global
 /// deduplication. Adapted from tokscale-core's MIT-licensed implementation.
 fn assign_subagent_messages_to_root_sessions(
     messages: &mut [UnifiedMessage],
     mut identities: Vec<CodexSessionIdentity>,
-    service_tier_snapshots_by_physical: &HashMap<
-        String,
-        Vec<parser::ServiceTierSnapshot>,
-    >,
+    service_tier_snapshots_by_physical: &HashMap<String, Vec<parser::ServiceTierSnapshot>>,
 ) {
     identities.sort_by(|left, right| left.physical_id.cmp(&right.physical_id));
 
     let upstream_by_physical = identities
         .iter()
-        .map(|identity| (identity.physical_id.clone(), identity.upstream_id.clone()))
+        .map(|identity| (identity.physical_id.as_str(), identity.upstream_id.as_str()))
         .collect::<HashMap<_, _>>();
     let mut physical_by_upstream = HashMap::new();
     let mut parent_by_upstream = HashMap::new();
 
     for message in messages.iter() {
-        if let Some(upstream_id) = upstream_by_physical.get(&message.session_id) {
+        if let Some((&physical_id, &upstream_id)) =
+            upstream_by_physical.get_key_value(message.session_id.as_str())
+        {
             physical_by_upstream
-                .entry(upstream_id.clone())
-                .or_insert_with(|| message.session_id.clone());
+                .entry(upstream_id)
+                .or_insert(physical_id);
         }
     }
     for identity in &identities {
         physical_by_upstream
-            .entry(identity.upstream_id.clone())
-            .or_insert_with(|| identity.physical_id.clone());
-        if let Some(parent_id) = identity.subagent_parent_id.as_ref() {
+            .entry(identity.upstream_id.as_str())
+            .or_insert(identity.physical_id.as_str());
+        if let Some(parent_id) = identity.subagent_parent_id.as_deref() {
             parent_by_upstream
-                .entry(identity.upstream_id.clone())
-                .or_insert_with(|| parent_id.clone());
+                .entry(identity.upstream_id.as_str())
+                .or_insert(parent_id);
         }
     }
 
+    let mut root_by_physical = HashMap::new();
+    let mut lineage_by_upstream = HashMap::new();
+    let mut path = Vec::new();
+    let mut ordered_subagents = Vec::new();
+    for identity in &identities {
+        let lineage = resolve_lineage(
+            &identity.upstream_id,
+            &parent_by_upstream,
+            &mut lineage_by_upstream,
+            &mut path,
+        );
+        if let Some(root) = lineage.root {
+            let physical_id = physical_by_upstream.get(root).copied().unwrap_or(root);
+            root_by_physical.insert(identity.physical_id.as_str(), physical_id);
+        }
+        if let Some(parent_id) = identity.subagent_parent_id.as_deref() {
+            if let Some(&parent_physical_id) = physical_by_upstream.get(parent_id) {
+                ordered_subagents.push((lineage.depth, identity, parent_physical_id));
+            }
+        }
+    }
     inherit_standalone_subagent_service_tiers(
         messages,
-        &identities,
-        &physical_by_upstream,
-        &parent_by_upstream,
+        ordered_subagents,
         service_tier_snapshots_by_physical,
     );
 
-    let mut root_by_physical = HashMap::new();
-    for identity in &identities {
-        let mut current = identity.upstream_id.as_str();
-        let mut visited = HashSet::new();
-        let mut logical_root = None;
-        loop {
-            if !visited.insert(current.to_string()) {
-                break;
-            }
-            let Some(parent) = parent_by_upstream.get(current) else {
-                logical_root = physical_by_upstream.get(current).cloned();
-                break;
-            };
-            if !physical_by_upstream.contains_key(parent) {
-                logical_root = Some(parent.clone());
-                break;
-            }
-            current = parent;
+    for message in messages {
+        let physical_id = message.session_id.as_str();
+        if let Some(upstream_id) = upstream_by_physical.get(physical_id) {
+            message.is_subagent = parent_by_upstream.contains_key(upstream_id);
         }
-        if let Some(logical_root) = logical_root {
-            root_by_physical.insert(identity.physical_id.clone(), logical_root);
+        if let Some(&root_session_id) = root_by_physical.get(physical_id) {
+            if physical_id != root_session_id {
+                message.session_id.clear();
+                message.session_id.push_str(root_session_id);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SessionLineage<'a> {
+    depth: usize,
+    root: Option<&'a str>,
+}
+
+enum LineageVisit<'a> {
+    Visiting(usize),
+    Resolved(SessionLineage<'a>),
+}
+
+fn resolve_lineage<'a>(
+    upstream_id: &'a str,
+    parent_by_upstream: &HashMap<&'a str, &'a str>,
+    lineage_by_upstream: &mut HashMap<&'a str, LineageVisit<'a>>,
+    path: &mut Vec<&'a str>,
+) -> SessionLineage<'a> {
+    let mut current = upstream_id;
+    let mut lineage = loop {
+        match lineage_by_upstream.get(current) {
+            Some(LineageVisit::Resolved(lineage)) => break *lineage,
+            Some(LineageVisit::Visiting(cycle_start)) => {
+                // The legacy walk counts the cycle once and leaves its roots unresolved.
+                let lineage = SessionLineage {
+                    depth: path.len() - cycle_start,
+                    root: None,
+                };
+                for session_id in path.drain(*cycle_start..) {
+                    lineage_by_upstream.insert(session_id, LineageVisit::Resolved(lineage));
+                }
+                break lineage;
+            }
+            None => {}
+        }
+
+        let Some(&parent_id) = parent_by_upstream.get(current) else {
+            let lineage = SessionLineage {
+                depth: 0,
+                root: Some(current),
+            };
+            lineage_by_upstream.insert(current, LineageVisit::Resolved(lineage));
+            break lineage;
+        };
+        lineage_by_upstream.insert(current, LineageVisit::Visiting(path.len()));
+        path.push(current);
+        current = parent_id;
+    };
+
+    while let Some(session_id) = path.pop() {
+        lineage.depth += 1;
+        lineage_by_upstream.insert(session_id, LineageVisit::Resolved(lineage));
+    }
+    lineage
+}
+
+#[derive(Default)]
+struct SessionMessages {
+    indices: Vec<usize>,
+    earliest_start_ms: Option<i64>,
+    has_known_tier: bool,
+}
+
+impl SessionMessages {
+    fn push(&mut self, index: usize, message: &UnifiedMessage) {
+        self.indices.push(index);
+        let start_ms = message
+            .duration_ms
+            .filter(|duration| *duration > 0)
+            .map_or(message.timestamp, |duration| {
+                message.timestamp.saturating_sub(duration)
+            });
+        self.earliest_start_ms = Some(
+            self.earliest_start_ms
+                .map_or(start_ms, |ms| ms.min(start_ms)),
+        );
+        self.has_known_tier |= message.service_tier != ServiceTier::Unknown;
+    }
+}
+
+struct ServiceTierTimeline {
+    events: Vec<(i64, ServiceTier)>,
+    uniform_tier: Option<ServiceTier>,
+}
+
+impl ServiceTierTimeline {
+    fn new(events: impl Iterator<Item = (i64, ServiceTier)>) -> Self {
+        let mut events = events.collect::<Vec<_>>();
+        let uniform_tier = events.first().and_then(|&(_, first)| {
+            events
+                .iter()
+                .all(|&(_, tier)| tier == first)
+                .then_some(first)
+        });
+        if uniform_tier.is_some() {
+            return Self {
+                events: Vec::new(),
+                uniform_tier,
+            };
+        }
+        // Keep the last source event at a tied timestamp, as max_by_key did.
+        events.sort_by_key(|&(timestamp, _)| timestamp);
+        Self {
+            events,
+            uniform_tier,
         }
     }
 
-    for message in messages {
-        if let Some(upstream_id) = upstream_by_physical.get(&message.session_id) {
-            message.is_subagent = parent_by_upstream.contains_key(upstream_id);
-        }
-        if let Some(root_session_id) = root_by_physical.get(&message.session_id) {
-            message.session_id.clone_from(root_session_id);
-        }
+    fn tier_at(&self, timestamp_ms: i64) -> Option<ServiceTier> {
+        let end = self
+            .events
+            .partition_point(|&(timestamp, _)| timestamp <= timestamp_ms);
+        let tier = if end > 0 {
+            Some(self.events[end - 1].1)
+        } else {
+            self.uniform_tier
+        };
+        tier.filter(|&tier| tier != ServiceTier::Unknown)
     }
 }
 
@@ -392,25 +552,13 @@ fn assign_subagent_messages_to_root_sessions(
 /// exact tier at spawn time; an explicit child tier always remains authoritative.
 fn inherit_standalone_subagent_service_tiers(
     messages: &mut [UnifiedMessage],
-    identities: &[CodexSessionIdentity],
-    physical_by_upstream: &HashMap<String, String>,
-    parent_by_upstream: &HashMap<String, String>,
-    service_tier_snapshots_by_physical: &HashMap<
-        String,
-        Vec<parser::ServiceTierSnapshot>,
-    >,
+    mut ordered_subagents: Vec<(usize, &CodexSessionIdentity, &str)>,
+    service_tier_snapshots_by_physical: &HashMap<String, Vec<parser::ServiceTierSnapshot>>,
 ) {
-    let mut ordered_subagents = identities
-        .iter()
-        .filter(|identity| identity.subagent_parent_id.is_some())
-        .map(|identity| {
-            (
-                lineage_depth(&identity.upstream_id, parent_by_upstream),
-                identity,
-            )
-        })
-        .collect::<Vec<_>>();
-    ordered_subagents.sort_by(|(left_depth, left), (right_depth, right)| {
+    if ordered_subagents.is_empty() {
+        return;
+    }
+    ordered_subagents.sort_by(|(left_depth, left, _), (right_depth, right, _)| {
         left_depth
             .cmp(right_depth)
             .then_with(|| {
@@ -421,126 +569,65 @@ fn inherit_standalone_subagent_service_tiers(
             .then_with(|| left.physical_id.cmp(&right.physical_id))
     });
 
-    for (_, identity) in ordered_subagents {
-        let child_has_messages = messages
-            .iter()
-            .any(|message| message.session_id == identity.physical_id);
-        let child_has_explicit_tier = messages.iter().any(|message| {
-            message.session_id == identity.physical_id
-                && message.service_tier != ServiceTier::Unknown
+    let related_physical_ids = ordered_subagents
+        .iter()
+        .flat_map(|&(_, identity, parent)| [identity.physical_id.as_str(), parent])
+        .collect::<HashSet<_>>();
+    let mut messages_by_physical = HashMap::<_, SessionMessages>::new();
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(&physical_id) = related_physical_ids.get(message.session_id.as_str()) {
+            messages_by_physical
+                .entry(physical_id)
+                .or_default()
+                .push(index, message);
+        }
+    }
+
+    let mut parent_timelines = HashMap::new();
+    for (_, identity, parent_id) in ordered_subagents {
+        let Some(child) = messages_by_physical.get(identity.physical_id.as_str()) else {
+            continue;
+        };
+        if child.has_known_tier {
+            continue;
+        }
+        let Some(started_at_ms) = identity.started_at_ms.or(child.earliest_start_ms) else {
+            continue;
+        };
+
+        let timeline = parent_timelines.entry(parent_id).or_insert_with(|| {
+            if let Some(snapshots) = service_tier_snapshots_by_physical
+                .get(parent_id)
+                .filter(|snapshots| !snapshots.is_empty())
+            {
+                ServiceTierTimeline::new(
+                    snapshots
+                        .iter()
+                        .map(|snapshot| (snapshot.timestamp_ms, snapshot.tier)),
+                )
+            } else {
+                let parent_messages = messages_by_physical
+                    .get(parent_id)
+                    .into_iter()
+                    .flat_map(|session| &session.indices)
+                    .map(|&index| (messages[index].timestamp, messages[index].service_tier));
+                ServiceTierTimeline::new(parent_messages)
+            }
         });
-        if !child_has_messages || child_has_explicit_tier {
+        let Some(tier) = timeline.tier_at(started_at_ms) else {
             continue;
+        };
+
+        let child = messages_by_physical
+            .get_mut(identity.physical_id.as_str())
+            .unwrap();
+        for &index in &child.indices {
+            messages[index].service_tier = tier;
         }
-
-        let Some(parent_upstream_id) = identity.subagent_parent_id.as_ref() else {
-            continue;
-        };
-        let Some(parent_physical_id) = physical_by_upstream.get(parent_upstream_id) else {
-            continue;
-        };
-        let child_started_at_ms = identity.started_at_ms.or_else(|| {
-            earliest_session_message_start(messages, &identity.physical_id)
-        });
-        let Some(child_started_at_ms) = child_started_at_ms else {
-            continue;
-        };
-        let Some(inherited_tier) = service_tier_at(
-            messages,
-            parent_physical_id,
-            child_started_at_ms,
-            service_tier_snapshots_by_physical
-                .get(parent_physical_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        ) else {
-            continue;
-        };
-
-        for message in messages.iter_mut().filter(|message| {
-            message.session_id == identity.physical_id
-                && message.service_tier == ServiceTier::Unknown
-        }) {
-            message.service_tier = inherited_tier;
-        }
+        child.has_known_tier = true;
+        // A later descendant may use this child's newly assigned message tiers.
+        parent_timelines.remove(identity.physical_id.as_str());
     }
-}
-
-fn lineage_depth(
-    upstream_id: &str,
-    parent_by_upstream: &HashMap<String, String>,
-) -> usize {
-    let mut current = upstream_id;
-    let mut visited = HashSet::new();
-    let mut depth = 0_usize;
-    while visited.insert(current.to_string()) {
-        let Some(parent) = parent_by_upstream.get(current) else {
-            break;
-        };
-        depth = depth.saturating_add(1);
-        current = parent;
-    }
-    depth
-}
-
-fn earliest_session_message_start(
-    messages: &[UnifiedMessage],
-    physical_id: &str,
-) -> Option<i64> {
-    messages
-        .iter()
-        .filter(|message| message.session_id == physical_id)
-        .map(|message| {
-            message
-                .duration_ms
-                .filter(|duration| *duration > 0)
-                .map_or(message.timestamp, |duration| {
-                    message.timestamp.saturating_sub(duration)
-                })
-        })
-        .min()
-}
-
-fn service_tier_at(
-    messages: &[UnifiedMessage],
-    physical_id: &str,
-    timestamp_ms: i64,
-    snapshots: &[parser::ServiceTierSnapshot],
-) -> Option<ServiceTier> {
-    if !snapshots.is_empty() {
-        if let Some(snapshot) = snapshots
-            .iter()
-            .filter(|snapshot| snapshot.timestamp_ms <= timestamp_ms)
-            .max_by_key(|snapshot| snapshot.timestamp_ms)
-        {
-            return (snapshot.tier != ServiceTier::Unknown).then_some(snapshot.tier);
-        }
-        let first_tier = snapshots[0].tier;
-        return (first_tier != ServiceTier::Unknown
-            && snapshots
-                .iter()
-                .all(|snapshot| snapshot.tier == first_tier))
-        .then_some(first_tier);
-    }
-
-    if let Some(message) = messages
-        .iter()
-        .filter(|message| {
-            message.session_id == physical_id && message.timestamp <= timestamp_ms
-        })
-        .max_by_key(|message| message.timestamp)
-    {
-        return (message.service_tier != ServiceTier::Unknown)
-            .then_some(message.service_tier);
-    }
-
-    let mut tiers = messages
-        .iter()
-        .filter(|message| message.session_id == physical_id)
-        .map(|message| message.service_tier);
-    let first_tier = tiers.next()?;
-    (first_tier != ServiceTier::Unknown && tiers.all(|tier| tier == first_tier))
-        .then_some(first_tier)
 }
 
 #[cfg(test)]
@@ -567,6 +654,96 @@ mod cache_tests {
 
     fn token(day: &str, input: i64) -> serde_json::Value {
         serde_json::json!({"type":"event_msg","timestamp":format!("{day}T12:00:03Z"),"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":2},"last_token_usage":{"input_tokens":10,"output_tokens":2}}}})
+    }
+
+    #[test]
+    fn independent_turns_with_identical_usage_survive_replayed_turns_and_file_copies() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".codex/sessions");
+        fs::create_dir_all(&directory).unwrap();
+        let day = "2026-01-01";
+        let report = |id: &str, parent| {
+            let mut records = fixture(id, parent, day)
+                .lines()
+                .filter(|line| !line.contains("task_started") && !line.contains("token_count"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            records.push(token(day, 10).to_string());
+            records.join("\n") + "\n"
+        };
+        let root = report("root", None);
+        let child = report("child", Some("root"));
+        for (name, contents) in [
+            ("a-root", root),
+            ("b-child", child.clone()),
+            ("c-copy", child),
+            ("d-sibling", report("sibling", Some("root"))),
+            // Older forks can copy a turn without a second session_meta.
+            ("e-replay", report("fork", Some("root")).replace("fork-turn", "root-turn")),
+        ] {
+            fs::write(directory.join(format!("{name}.jsonl")), contents).unwrap();
+        }
+        let options = LocalParseOptions {
+            home_dir: home.path().to_str().map(str::to_owned),
+            ..Default::default()
+        };
+        let read = || parse_local_codex_messages(options.clone(), &CodexPricing::bundled()).unwrap();
+        let messages = read();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.iter().filter(|m| m.is_subagent).count(), 2);
+        assert!(messages.iter().all(|m| m.session_id == "a-root"));
+        assert_eq!(messages.iter().map(|m| m.tokens.total()).sum::<i64>(), 36);
+        assert_eq!(read(), messages);
+        // Both files now sort before their respective originals. A grandchild
+        // can copy an ancestor's turn without copying its session header.
+        fs::rename(directory.join("e-replay.jsonl"), directory.join("00-replay.jsonl")).unwrap();
+        let grandchild = report("nested", Some("child")).replace("nested-turn", "child-turn");
+        fs::write(directory.join("01-nested.jsonl"), grandchild).unwrap();
+        assert_eq!(read(), messages);
+
+        // A user fork replays the parent but owns its subsequent turns.
+        let fork = serde_json::json!({"type":"session_meta","payload":{
+            "id":"user-fork", "thread_source":"user", "forked_from_id":"child"
+        }});
+        let replay = report("child", Some("root"));
+        let (_, replayed_turn) = replay.split_once('\n').unwrap();
+        let new_turn = serde_json::json!({"type":"turn_context","payload":{
+            "turn_id":"fresh", "model":"gpt-5.6-sol"
+        }});
+        fs::write(
+            directory.join("02-user-fork.jsonl"),
+            format!("{fork}\n{replayed_turn}{new_turn}\n{}\n", token(day, 20)),
+        ).unwrap();
+        let after = read();
+        assert_eq!(after.len(), 4);
+        let fork = after.iter().find(|m| m.session_id == "02-user-fork").unwrap();
+        assert_eq!(fork.source_turn_id.as_deref(), Some("fresh"));
+        assert!(!fork.is_subagent);
+        assert_eq!(after.iter().filter(|m| m.is_subagent).count(), 2);
+    }
+
+    #[test]
+    fn independent_incremental_reports_can_share_a_timestamp_and_model() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".codex/sessions");
+        fs::create_dir_all(&directory).unwrap();
+        for (name, id) in [("one", "a"), ("two", "b"), ("copy", "a")] {
+            let body = [
+                serde_json::json!({"type":"session_meta","payload":{"id":id}}),
+                serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}),
+                serde_json::json!({"timestamp":"2026-01-01T12:00:03Z","type":"event_msg","payload":{
+                    "type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":2}}
+                }}),
+            ].map(|line| line.to_string()).join("\n");
+            fs::write(directory.join(format!("{name}.jsonl")), body).unwrap();
+        }
+        let options = LocalParseOptions {
+            home_dir: home.path().to_str().map(str::to_owned),
+            ..Default::default()
+        };
+        let messages = parse_local_codex_messages(options, &CodexPricing::bundled()).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.iter().map(|m| m.tokens.total()).sum::<i64>(), 24);
     }
 
     #[test]

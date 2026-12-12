@@ -217,6 +217,7 @@ struct CodexParseState {
     session_workspace_label: Option<String>,
     session_is_subagent: bool,
     forked_child_waiting_for_turn_context: bool,
+    child_has_response: bool,
     forked_child_inherited_baseline: Option<CodexTotals>,
     forked_child_inherited_reported_total: Option<i64>,
     pending_turn_start: bool,
@@ -394,6 +395,7 @@ fn parse_codex_reader<R: BufRead>(
                 if entry_type == "event_msg"
                     && payload.payload_type.as_deref() == Some("task_started")
                 {
+                    state.child_has_response = false;
                     state.current_source_turn_id.clone_from(&payload.turn_id);
                     state.pending_turn_start = true;
                     state.accepts_response_item_user_messages = false;
@@ -402,6 +404,14 @@ fn parse_codex_reader<R: BufRead>(
                 }
 
                 if entry_type == "turn_context" {
+                    // A fork may replay the original turn without its task_started
+                    // event. Keep that ID so both copies have the same scope.
+                    if let Some(id) = payload.turn_id.as_ref().filter(|id| !id.is_empty()) {
+                        if state.current_source_turn_id.as_ref() != Some(id) {
+                            state.child_has_response = false;
+                            state.current_source_turn_id = Some(id.clone());
+                        }
+                    }
                     state.current_model = payload_model.clone();
                     state.current_reasoning_effort = payload.effort.as_ref()
                         .or(payload.reasoning_effort.as_ref())
@@ -444,6 +454,7 @@ fn parse_codex_reader<R: BufRead>(
                     && payload.payload_type.as_deref() == Some("agent_message")
                 {
                     if state.session_is_subagent {
+                        state.child_has_response = true;
                         state.pending_output_preview = payload
                             .message
                             .as_deref()
@@ -493,6 +504,13 @@ fn parse_codex_reader<R: BufRead>(
                 }
 
                 if is_response_item {
+                    if state.forked_child_inherited_baseline.is_some() {
+                        state.child_has_response |= match payload.payload_type.as_deref() {
+                            Some("function_call" | "custom_tool_call" | "reasoning") => true,
+                            Some("message") => payload.role.as_deref() == Some("assistant"),
+                            _ => false,
+                        };
+                    }
                     if state.accepts_response_item_user_messages {
                         if let Some(preview) = codex_response_item_user_preview(&payload) {
                             if codex_message_is_human_turn(Some(&preview)) {
@@ -574,7 +592,9 @@ fn parse_codex_reader<R: BufRead>(
 
                     let total_usage = info.total_token_usage.as_ref().map(CodexTotals::from_usage);
                     let last_usage = info.last_token_usage.as_ref().map(CodexTotals::from_usage);
-                    if forked_child_should_skip_inherited_snapshot(
+                    if child_restarted_counters(&state, total_usage, last_usage) {
+                        state.previous_totals = None;
+                    } else if forked_child_should_skip_inherited_snapshot(
                         &state,
                         info.total_token_usage.as_ref(),
                         total_usage,
@@ -760,6 +780,7 @@ fn apply_session_meta(state: &mut CodexParseState, payload: &CodexPayload) {
         state.forked_child_session_id = payload.id.clone();
         if !repeated_active_child_meta {
             state.forked_child_waiting_for_turn_context = true;
+            state.child_has_response = false;
             state.forked_child_replay_session_id = None;
             state.forked_child_inherited_baseline = None;
             state.forked_child_inherited_reported_total = None;
@@ -1081,6 +1102,25 @@ fn remember_forked_child_inherited_baseline(state: &mut CodexParseState, info: &
     state.forked_child_inherited_reported_total = reported_total_tokens(total_usage);
 }
 
+fn child_restarted_counters(
+    state: &CodexParseState,
+    total: Option<CodexTotals>,
+    last: Option<CodexTotals>,
+) -> bool {
+    let (Some(baseline), Some(total)) = (state.forked_child_inherited_baseline, total) else {
+        return false;
+    };
+    // A lower snapshot alone may just be history. Require a new child response
+    // and a cumulative count consisting entirely of that response's own usage.
+    state.session_is_subagent
+        && state.current_source_turn_id.is_some()
+        && state.child_has_response
+        && total.total() > 0
+        && last == Some(total)
+        && total != baseline
+        && total.is_within(baseline)
+}
+
 fn forked_child_should_skip_inherited_snapshot(
     state: &CodexParseState,
     total_usage: Option<&CodexTokenUsage>,
@@ -1105,10 +1145,13 @@ fn codex_token_count_dedup_key(
     upstream_session_id: &str,
     total_usage: Option<CodexTotals>,
 ) -> String {
+    // The caller scopes identified turns to the full fork family. Fall back to
+    // the immediate parent for older reports that do not identify a turn.
+    let turn = message.source_turn_id.as_deref().unwrap_or_default();
+    let upstream_session_id = if turn.is_empty() { upstream_session_id } else { "" };
     if let Some(total) = total_usage {
         return format!(
-            "codex:token_count-total:{}:{}:{}:{}:{}:{}:{}:{}",
-            upstream_session_id,
+            "codex:token_count-total:{upstream_session_id}:{turn}:{}:{}:{}:{}:{}:{}:{}",
             message.provider_id,
             model,
             total.input,
@@ -1119,7 +1162,7 @@ fn codex_token_count_dedup_key(
         );
     }
     format!(
-        "codex:token_count:{}:{}:{}:{}:{}:{}:{}:{}",
+        "codex:token_count:{upstream_session_id}:{turn}:{}:{}:{}:{}:{}:{}:{}:{}",
         message.timestamp,
         message.provider_id,
         model,
@@ -1387,5 +1430,58 @@ mod tests {
         let messages = parse(&lines);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tokens.total(), 135);
+    }
+
+    fn nested_replay() -> String {
+        // The new child includes two older sessions and one inherited snapshot.
+        let baseline = token_line("2026-01-01T00:00:01Z", (1000, 50, 0, 0), (40, 5, 0, 0));
+        [
+            r#"{"type":"session_meta","payload":{"id":"019aaa00-0030-7000-8000-000000000000","thread_source":"subagent","forked_from_id":"parent"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"root"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4-mini","turn_id":"019aaa00-0010-7000-8000-000000000000"}}"#,
+            &token_line("2026-01-01T00:00:00Z", (500, 30, 0, 0), (25, 5, 0, 0)),
+            r#"{"type":"session_meta","payload":{"id":"parent"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4-mini","turn_id":"019aaa00-0020-7000-8000-000000000000"}}"#,
+            &baseline,
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4-mini","turn_id":"019aaa00-0040-7000-8000-000000000000"}}"#,
+            &baseline,
+        ].join("\n") + "\n"
+    }
+
+    #[test]
+    fn nested_fork_ignores_parent_replay_and_repeated_baseline() {
+        let mut lines = nested_replay();
+        assert!(parse(&lines).is_empty());
+        lines.push_str(&token_line("2026-01-01T00:00:02Z", (100, 10, 0, 0), (100, 10, 0, 0)));
+        lines.push('\n');
+        assert!(parse(&lines).is_empty());
+        lines.push_str(&token_line("2026-01-01T00:00:05Z", (1040, 55, 0, 0), (40, 5, 0, 0)));
+        let messages = parse(&lines);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.total(), 45);
+    }
+
+    #[test]
+    fn independent_child_response_can_restart_counters_below_an_inherited_baseline() {
+        let lines = [
+            nested_replay(),
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"new answer"}}"#.into(),
+            token_line("2026-01-01T00:00:03Z", (100, 10, 0, 0), (100, 10, 0, 0)),
+            token_line("2026-01-01T00:00:04Z", (200, 20, 0, 0), (100, 10, 0, 0)),
+        ].join("\n");
+        let messages = parse(&lines);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].output_preview.as_deref(), Some("new answer"));
+        assert_eq!(messages.iter().map(|m| m.tokens.total()).sum::<i64>(), 220);
+    }
+
+    #[test]
+    fn tool_call_can_restart_child_counters_but_tool_result_cannot() {
+        let usage = token_line("2026-01-01T00:00:03Z", (100, 10, 0, 0), (100, 10, 0, 0));
+        for (kind, count) in [("function_call_output", 0), ("function_call", 1)] {
+            let item = serde_json::json!({"type":"response_item","payload":{"type":kind}});
+            let messages = parse(&format!("{}{item}\n{usage}", nested_replay()));
+            assert_eq!(messages.len(), count, "{kind}");
+        }
     }
 }
