@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use chrono::{Days, Local, NaiveDate};
+use crate::StatisticsTimeZone;
+use chrono::{Days, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -383,6 +384,7 @@ pub fn load_usage_snapshot(
     today: NaiveDate,
     generated_at_ms: i64,
     day_count: usize,
+    zone: StatisticsTimeZone,
 ) -> Result<Option<MemoryUsageSnapshot>, String> {
     if !path.is_file() {
         return Ok(None);
@@ -405,17 +407,19 @@ pub fn load_usage_snapshot(
     let first_day = today
         .checked_sub_days(Days::new((day_count - 1) as u64))
         .ok_or("memory usage day range is too large")?;
+    let from_ms = zone.day_start_ms(first_day).ok_or("invalid first memory day")?;
+    let until_ms = today.succ_opt().and_then(|d| zone.day_start_ms(d))
+        .ok_or("invalid last memory day")?;
     let mut totals_by_day: BTreeMap<NaiveDate, MemoryUsageTotals> = BTreeMap::new();
     let mut statement = connection
         .prepare(
             "SELECT event_at_ms, phase, token_type, delta_tokens
              FROM memory_observations
-             WHERE event_at_ms <= ?1 AND delta_tokens > 0
-             ORDER BY event_at_ms, id",
+             WHERE event_at_ms >= ?1 AND event_at_ms < ?2 AND delta_tokens > 0",
         )
         .map_err(|error| format!("could not query memory telemetry observations: {error}"))?;
     let rows = statement
-        .query_map([generated_at_ms], |row| {
+        .query_map([from_ms, until_ms.min(generated_at_ms.saturating_add(1))], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -427,10 +431,9 @@ pub fn load_usage_snapshot(
     for row in rows {
         let (event_at_ms, phase, token_type, delta_tokens) =
             row.map_err(|error| format!("could not decode memory telemetry observation: {error}"))?;
-        let Some(timestamp) = chrono::DateTime::from_timestamp_millis(event_at_ms) else {
+        let Some(date) = zone.date_at_ms(event_at_ms) else {
             continue;
         };
-        let date = timestamp.with_timezone(&Local).date_naive();
         if date < first_day || date > today {
             continue;
         }
@@ -470,6 +473,41 @@ pub fn load_usage_snapshot(
         range_totals,
         days,
     }))
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn memory_uses_statistics_zone_and_respects_query_and_sample_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.sqlite");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let start = StatisticsTimeZone::Utc.day_start_ms(date).unwrap();
+        let store = MemoryStore::open(&path, start - 1).unwrap();
+        // The third event belongs to 00:10 on December 13 in Asia/Shanghai.
+        for (offset, tokens) in [(-1, 1), (0, 2), (58_200_000, 4), (86_399_999, 8), (86_400_000, 16)] {
+            let at = start + offset;
+            store.connection.execute(
+                "INSERT INTO memory_observations(
+                 observation_key, received_at_ms, event_at_ms, metric_name, phase, token_type,
+                 temporality, start_time_unix_nano, time_unix_nano, resource_fingerprint,
+                 resource_identity, attribute_fingerprint, sum_tokens, delta_tokens)
+                 VALUES(?1, ?1, ?1, 'fixture', 1, 'input', 1, '0', '0', '', '', '', ?2, ?2)",
+                params![at, tokens],
+            ).unwrap();
+        }
+        let snapshot = |zone, now| load_usage_snapshot(&path, date, now, 1, zone)
+            .unwrap().unwrap().today.phase1.input;
+        assert_eq!(snapshot(StatisticsTimeZone::Utc, start + 58_200_000), 6);
+        assert_eq!(snapshot(StatisticsTimeZone::Utc, start + 90_000_000), 14);
+        let local = StatisticsTimeZone::Local;
+        let expected = [(-1, 1), (0, 2), (58_200_000, 4), (86_399_999, 8), (86_400_000, 16)]
+            .into_iter().filter(|(offset, _)| local.date_at_ms(start + offset) == Some(date))
+            .map(|(_, tokens)| tokens).sum::<i64>();
+        assert_eq!(snapshot(local, start + 90_000_000), expected);
+    }
 }
 
 fn metadata_i64(connection: &Connection, key: &str) -> Result<Option<i64>, String> {

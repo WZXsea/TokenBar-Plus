@@ -47,7 +47,18 @@ try {
         }
         $binaryDirectory = Join-Path $projectRoot 'src-tauri/binaries'
         New-Item -ItemType Directory -Force -Path $binaryDirectory | Out-Null
-        $sourceHelper = Join-Path $repositoryRoot 'Helper/target/release/tokenbar-helper.exe'
+        $helperMetadata = & cargo metadata --manifest-path ../Helper/Cargo.toml --locked --no-deps --format-version 1
+        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the helper build directory.' }
+        $sourceHelper = Join-Path ($helperMetadata | ConvertFrom-Json).target_directory 'release/tokenbar-helper.exe'
+        $appMetadata = & cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1
+        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Windows build directory.' }
+        $appMetadata = $appMetadata | ConvertFrom-Json
+        $backendVersion = ($appMetadata.packages | Where-Object { $_.name -eq 'tokenbar-windows' }).version
+        $tauriVersion = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+        $frontendVersion = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+        if ($backendVersion -cne $frontendVersion -or $backendVersion -cne $tauriVersion) {
+            throw 'Windows versions disagree in Cargo.toml, package.json and tauri.conf.json.'
+        }
         $bundledHelper = Join-Path $binaryDirectory "tokenbar-helper-$targetTriple.exe"
         Copy-Item -LiteralPath $sourceHelper -Destination $bundledHelper -Force
         & npm.cmd ci --no-fund --no-audit
@@ -62,10 +73,10 @@ try {
         }
         & node scripts/licenses.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Dependency license generation failed.' }
-        if ($NoInstaller) { & npm.cmd run tauri -- build --no-bundle }
+        if ($NoInstaller) { & npm.cmd run tauri -- build --no-bundle -- --locked }
         else { & npm.cmd run package }
         if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
-        Write-Output ('Application: ' + (Join-Path $projectRoot 'src-tauri/target/release/tokenbar-windows.exe'))
+        Write-Output ('Application: ' + (Join-Path $appMetadata.target_directory 'release/tokenbar-windows.exe'))
         Write-Output ('Build log: ' + $logPath)
     } finally { Pop-Location }
 } finally { Stop-Transcript | Out-Null }

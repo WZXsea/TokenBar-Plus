@@ -170,6 +170,8 @@ fn free_slot(
 
 const COLUMN_NORMAL: i32 = 156;
 const COLUMN_COMPACT: i32 = 112;
+const COLUMN_HEIGHT: i32 = 32;
+const VERTICAL_PADDING: i32 = 2;
 pub(crate) const CHART_WIDTH: i32 = 36;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,14 @@ fn place_segments(
 ) -> Option<Placement> {
     let px = |value: i32| ((value as i64 * dpi as i64) / 96) as i32;
     let vertical = bounds.height() > bounds.width();
+    let height = px(COLUMN_HEIGHT);
+    let vertical_padding = px(VERTICAL_PADDING);
+    if count == 0
+        || (vertical && bounds.width() - 2 * vertical_padding < px(COLUMN_COMPACT))
+        || (!vertical && bounds.height() < height)
+    {
+        return None;
+    }
     let intervals: Vec<_> = occupied
         .iter()
         .map(|r| {
@@ -238,7 +248,6 @@ fn place_segments(
     let try_place = |count: usize, column_width: i32, compact: bool, chart: bool| {
         let gap = if vertical { 0 } else { px(7) };
         let column_width = px(column_width + if chart { CHART_WIDTH } else { 0 });
-        let height = px(32);
         let extent = if vertical {
             height * count as i32
         } else {
@@ -247,13 +256,12 @@ fn place_segments(
         let (position, extent) = free_slot(start, end, &intervals, extent, extent, left)?;
         let area = if vertical {
             Rect {
-                left: bounds.left + px(2),
-                right: bounds.right - px(2),
+                left: bounds.left + vertical_padding,
+                right: bounds.right - vertical_padding,
                 top: position,
                 bottom: position + extent,
             }
         } else {
-            let height = height.min(bounds.height());
             let top = bounds.top + (bounds.height() - height) / 2;
             Rect {
                 left: position,
@@ -1312,6 +1320,44 @@ mod tests {
         assert_eq!(placement.column(1).width(), 244);
         assert_eq!(placement.area.height(), 48);
         assert_eq!(placement.area.right, -12);
+    }
+
+    #[test]
+    fn placement_requires_room_to_draw_two_rows_at_the_current_dpi() {
+        let horizontal = Rect {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 47,
+        };
+        assert!(place_segments(horizontal, &[], 2, true, false, 144).is_none());
+        let horizontal = Rect {
+            bottom: 48,
+            ..horizontal
+        };
+        assert_eq!(
+            place_segments(horizontal, &[], 2, true, false, 144)
+                .unwrap()
+                .area
+                .height(),
+            48
+        );
+
+        let vertical = Rect {
+            left: 0,
+            top: 0,
+            right: 173,
+            bottom: 1000,
+        };
+        assert!(place_segments(vertical, &[], 2, true, false, 144).is_none());
+        let vertical = Rect {
+            right: 174,
+            ..vertical
+        };
+        let fit = place_segments(vertical, &[], 2, true, false, 144).unwrap();
+        assert!(fit.compact);
+        assert_eq!(fit.column(0).width(), 168);
+        assert_eq!(fit.column(0).height(), 48);
     }
 
     #[test]

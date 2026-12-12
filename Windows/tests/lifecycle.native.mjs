@@ -92,6 +92,11 @@ try {
   await connection.invoke("test_lifecycle_action", { action: "close-panel" });
   await until(async () => !await shown(connection), "Closing the panel did not hide it");
   assert.equal(resident.result, undefined, "Closing the panel terminated the resident app");
+  await connection.invoke("test_lifecycle_action", { action: "open-settings" });
+  await until(() => connection.evaluate("!!document.querySelector('form [name=recentLimit]')"),
+    "The tray settings action did not open its target view");
+  assert.equal(await connection.invoke("consume_settings_request"), false);
+  report.push({ check: "tray settings request consumed once", outcome: "passed" });
   const cycles = 3;
   for (let cycle = 0; cycle < cycles; cycle++) {
     const previousId = connection.id;

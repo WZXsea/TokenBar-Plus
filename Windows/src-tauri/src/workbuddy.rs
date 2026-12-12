@@ -202,6 +202,21 @@ struct Saved {
 }
 
 impl Saved {
+    // Preserve the isolated WebView profile across an offline first launch.
+    // A connection without a confirmed sample never produces a numeric balance.
+    fn pending(scope: Uuid) -> Self {
+        Self {
+            state: credits::State {
+                account_scope: scope.to_string(),
+                reading: None,
+                events: Vec::new(),
+                intervals: Vec::new(),
+            },
+            plan: None,
+            groups: Vec::new(),
+        }
+    }
+
     fn project(
         old: Option<&Self>,
         scope: Uuid,

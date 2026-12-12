@@ -123,6 +123,49 @@ struct WorkBuddyCreditParityTests {
         }
     }
 
+    @Test("A paginated ledger preserves old charges, unknown days, and equal-time precedence through one Helper call",
+          .enabled(if: FileManager.default.isExecutableFile(atPath: Self.helper.path)), arguments: [false, true])
+    func paginatedLedgerReplay(keepExistingOverlap: Bool) async throws {
+        let scope = UUID()
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let firstDay = WorkBuddyCreditRequest.date(1_735_689_600_000)
+        let secondDay = firstDay.addingTimeInterval(86_400)
+        let fourthDay = secondDay.addingTimeInterval(172_800)
+        let cutoff = fourthDay.addingTimeInterval(3_600)
+        func page(from start: Date, until end: Date, charge: Double) -> WorkBuddyCreditLedger {
+            WorkBuddyCreditLedger(asOf: end, coveredFrom: start, events: [.init(at: start, charged: charge)])
+        }
+        let datedHistory = page(from: secondDay, until: secondDay.addingTimeInterval(86_399.999), charge: 3)
+        let previousLedger = datedHistory.merging(with: page(from: fourthDay, until: cutoff, charge: 99))
+        let paginated = page(from: firstDay, until: firstDay.addingTimeInterval(86_399.999), charge: 1)
+            .merging(with: page(from: fourthDay, until: cutoff, charge: 7))
+        #expect(paginated.intervals.count == 2)
+        let acceptedLedger = keepExistingOverlap ? paginated.merging(with: previousLedger) : previousLedger.merging(with: paginated)
+
+        func snapshot(balance: Double, at date: Date, ledger: WorkBuddyCreditLedger) -> QuotaSnapshot {
+            QuotaSnapshot(session: nil, weekly: nil, resetCredits: nil, updatedAt: date,
+                          accountCredits: WorkBuddyAccountCredits(remaining: balance, groups: [], ledger: ledger, accountScope: scope))
+        }
+        let pacing = WorkBuddyCreditPacing(statisticsTimeZone: .utc, timeZone: utc)
+        let previous = try #require(pacing.recording(
+            snapshot(balance: 120, at: cutoff, ledger: previousLedger), after: nil))
+        let observed = snapshot(balance: 100, at: cutoff.addingTimeInterval(1), ledger: acceptedLedger)
+        let current = try #require(pacing.recording(observed, after: previous))
+        let helper = RecordingCreditHelper(executable: Self.helper)
+        let projection = try #require(try await WorkBuddyCreditProjection.load(
+            using: helper, scope: scope, timeZone: utc, statisticsTimeZone: .utc,
+            now: current.updatedAt, current: current, previous: previous, previousState: nil,
+            sample: observed, observation: paginated))
+        let requests = await helper.requests
+        #expect(requests.count == 1)
+        #expect(requests.first?.observation == nil)
+        #expect(projection.state.intervals.count == 2)
+        #expect(projection.reading.baseline == 120)
+        #expect(projection.reading.balance == 100)
+        #expect(projection.days.suffix(4).map(\.amount) == [1, 3, nil, keepExistingOverlap ? 99 : 7])
+        #expect(projection.days.suffix(4).map(\.coverage) == [.complete, .complete, .unknown, .complete])
+    }
+
     @Test("Process stdin concurrently drains output and times out a non-reading child")
     func boundedProcessInput() async throws {
         let input = Data(repeating: 0x41, count: 256 * 1_024)
@@ -200,6 +243,18 @@ struct WorkBuddyCreditParityTests {
         return QuotaSnapshot(
             session: nil, weekly: nil, resetCredits: nil, updatedAt: at,
             accountCredits: WorkBuddyAccountCredits(remaining: balance, groups: [], ledger: ledger, accountScope: scope))
+    }
+}
+
+private actor RecordingCreditHelper: WorkBuddyCreditSummarizing {
+    let local: ActivityService
+    private(set) var requests: [WorkBuddyCreditRequest] = []
+
+    init(executable: URL) { self.local = ActivityService(helperURL: executable) }
+
+    func summarizeWorkBuddyCredits(_ request: WorkBuddyCreditRequest, timeZone: String) async throws -> WorkBuddyCreditSummary {
+        self.requests.append(request)
+        return try await self.local.summarizeWorkBuddyCredits(request, timeZone: timeZone)
     }
 }
 

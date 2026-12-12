@@ -1,7 +1,7 @@
 {
   "name": "tokenbar-windows",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.2-plus.1.dev",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
@@ -9,7 +9,7 @@
     "test": "vitest run",
     "tauri": "tauri",
     "desktop": "tauri dev",
-    "package": "tauri build --bundles nsis"
+    "package": "tauri build --bundles nsis -- --locked"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.1"

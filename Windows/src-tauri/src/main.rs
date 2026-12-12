@@ -44,7 +44,7 @@ use tokio::sync::Mutex;
 struct Dashboard {
     settings: settings::Settings,
     snapshot: Option<Arc<ActivitySnapshot>>,
-    speeds: std::collections::BTreeMap<String, tokenbar_helper::speed::SpeedReport>,
+    speeds: Arc<std::collections::BTreeMap<String, tokenbar_helper::speed::SpeedReport>>,
     credits: Option<Arc<workbuddy::Credits>>,
     workbuddy_connected: bool,
     workbuddy_loading: bool,
@@ -76,6 +76,7 @@ struct AppState {
     publish_lock: Mutex<()>,
     receiver: Mutex<Option<tokio::process::Child>>,
     pinned: AtomicBool,
+    settings_requested: AtomicBool,
     exiting: AtomicBool,
     panel_creation: Mutex<()>,
     taskbar: taskbar::Controller,
@@ -89,9 +90,29 @@ fn state(app: &tauri::AppHandle) -> Arc<AppState> {
 }
 fn show(app: &tauri::AppHandle) {
     let handle = app.clone();
-    lifecycle::with_panel(app, move |window| show_panel(&handle, &window));
+    lifecycle::with_panel(app, move |window| show_panel(&handle, &window, None));
 }
-fn show_panel(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+fn show_settings(app: &tauri::AppHandle) {
+    state(app).settings_requested.store(true, Ordering::Release);
+    let owner = app.clone();
+    lifecycle::with_panel(app, move |window| {
+        show_panel(&owner, &window, None);
+        // On a new WebView the JS listener may still be loading. Its startup read
+        // consumes this same request, so the menu action is delivered exactly once.
+        let _ = owner.emit_to("main", "open-settings", ());
+    });
+}
+
+#[tauri::command]
+fn consume_settings_request(app: tauri::AppHandle) -> bool {
+    state(&app).settings_requested.swap(false, Ordering::AcqRel)
+}
+fn show_panel(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    anchor: Option<taskbar::Rect>,
+) {
+    let _ = lifecycle::fit_panel(window, anchor);
     let shown = window.show().is_ok();
     let _ = window.set_focus();
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
@@ -180,27 +201,8 @@ fn toggle_existing_panel(
     }
     *active = platform.to_string();
     drop(active);
-    let center_x = (anchor.left + anchor.right) as f64 / 2.0;
-    let center_y = (anchor.top + anchor.bottom) as f64 / 2.0;
-    if let Ok(Some(monitor)) = window.monitor_from_point(center_x, center_y) {
-        let area = monitor.work_area();
-        if let Ok(size) = window.outer_size() {
-            let (x, y) = taskbar::panel_position(
-                anchor,
-                taskbar::Rect {
-                    left: area.position.x,
-                    top: area.position.y,
-                    right: area.position.x + area.size.width as i32,
-                    bottom: area.position.y + area.size.height as i32,
-                },
-                size.width as i32,
-                size.height as i32,
-            );
-            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
-        }
-    }
     let _ = app.emit_to("main", "open-platform", platform);
-    show_panel(app, window);
+    show_panel(app, window, Some(anchor));
 }
 
 #[tauri::command]
@@ -336,7 +338,7 @@ async fn save_settings(
         let roots_changed = !old.same_roots(&settings);
         if roots_changed || zone_changed || old.custom_pricing != settings.custom_pricing {
             dashboard.snapshot = None;
-            dashboard.speeds.clear();
+            dashboard.speeds = Arc::default();
         }
         if roots_changed || zone_changed || old.codex_binary != settings.codex_binary {
             dashboard.quotas.clear();
@@ -364,9 +366,25 @@ async fn save_settings(
         if !settings.show_workbuddy {
             state.sand.clear();
         }
+        let refresh_changed = credentials_changed
+            || old.sync_device_name != settings.sync_device_name
+            || roots_changed
+            || zone_changed
+            || old.custom_pricing != settings.custom_pricing
+            || old.codex_binary != settings.codex_binary
+            || old.refresh_seconds != settings.refresh_seconds
+            || old.memory_enabled != settings.memory_enabled
+            || settings::PLATFORMS
+                .iter()
+                .any(|p| old.shows(p) != settings.shows(p));
+        let portal_changed = zone_changed || old.show_workbuddy != settings.show_workbuddy;
         dashboard.settings = settings;
-        state.refresh.reconfigure();
-        state.portal_wakeup.notify_one();
+        if refresh_changed {
+            state.refresh.reconfigure();
+        }
+        if portal_changed {
+            state.portal_wakeup.notify_one();
+        }
     }
     drop(_sync);
     drop(_guard);
@@ -584,6 +602,7 @@ fn main() {
                 get_dashboard, refresh_dashboard, save_settings, set_pinned, sand_frame,
                 workbuddy::portal::connect_workbuddy, workbuddy::portal::refresh_workbuddy, workbuddy::portal::disconnect_workbuddy,
                 queries::get_year_history, queries::price_quote, queries::check_for_updates, queries::open_release,
+                queries::open_update_asset, consume_settings_request,
                 request_detail, copy_text, open_session,
                 get_taskbar_status, get_active_platform, set_active_platform, set_sync_scope
                 $(,$extra)*
@@ -621,7 +640,15 @@ fn main() {
             handler(invoke)
         })
         .setup(|app| {
-            let dir = app.path().app_local_data_dir()?;
+            // A redirected or just-created Windows profile may not yet have a
+            // shell known-folder mapping. Use its explicit per-user data root.
+            let dir = app.path().app_local_data_dir().or_else(|err| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .filter(|base| base.is_absolute() && base.is_dir())
+                    .map(|base| base.join(&app.config().identifier))
+                    .ok_or(err)
+            })?;
             std::fs::create_dir_all(&dir)?;
             settings::migrate_from_packaged_peer(&dir);
             let (mut settings, error) = match settings::load(&dir) {
@@ -693,6 +720,7 @@ fn main() {
                 publish_lock: Mutex::new(()),
                 receiver: Mutex::new(None),
                 pinned: AtomicBool::new(false),
+                settings_requested: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
                 panel_creation: Mutex::new(()),
                 taskbar: taskbar::Controller::new(),
@@ -716,10 +744,7 @@ fn main() {
                     "refresh" => {
                         state(app).refresh.request();
                     }
-                    "settings" => {
-                        show(app);
-                        let _ = app.emit_to("main", "open-settings", ());
-                    }
+                    "settings" => show_settings(app),
                     "quit" => lifecycle::quit(app),
                     _ => {}
                 })
@@ -746,9 +771,11 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            if std::env::args().any(|a| a == "--background") {
-                if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                if std::env::args().any(|a| a == "--background") {
                     let _ = window.hide();
+                } else {
+                    let _ = lifecycle::fit_panel(&window, None);
                 }
             }
             let handle = app.handle().clone();
@@ -838,6 +865,10 @@ fn main() {
 #[tauri::command]
 async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
     match action.as_str() {
+        "open-settings" => {
+            show_settings(&app);
+            Ok(())
+        }
         "destroy-panel" => app
             .get_webview_window("main")
             .ok_or("missing panel")?

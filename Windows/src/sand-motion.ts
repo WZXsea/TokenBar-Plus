@@ -83,6 +83,7 @@ export function createSandMotion(invoke: SandInvoke, frame: (data: SandFrame) =>
     } catch {
       if (command.action !== "close" && session === command.sessionId && epoch === requestEpoch) {
         running = false;
+        nextFlow = undefined;
         taps = 0;
         unavailable();
       }

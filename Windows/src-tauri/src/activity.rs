@@ -56,8 +56,9 @@ pub fn reset_args(quotas: &Quotas, now: i64) -> Vec<String> {
         if window.window_minutes == Some(10_080) {
             if let Some(start) = window
                 .resets_at_ms
+                .filter(|&end| now < end)
                 .and_then(|end| end.checked_sub(604_800_000))
-                .filter(|&start| start > 0 && start <= now && now - start <= 8 * 86_400_000)
+                .filter(|&start| start > 0 && start <= now)
             {
                 args.extend([flag.into(), start.to_string()]);
             }
@@ -173,6 +174,7 @@ mod tests {
         let start = 1_770_000_000_000;
         let window = Window {
             used_percent: 12.0,
+            usage_known: true,
             window_minutes: Some(10080),
             resets_at_ms: Some(start + 604_800_000),
         };
@@ -188,6 +190,11 @@ mod tests {
             reset_args(&quotas, start),
             ["--weekly-reset-ms", "1770000000000"]
         );
-        assert!(reset_args(&quotas, start + 9 * 86_400_000).is_empty());
+        assert_eq!(
+            reset_args(&quotas, start + 604_800_000 - 1),
+            ["--weekly-reset-ms", "1770000000000"]
+        );
+        assert!(reset_args(&quotas, start + 604_800_000).is_empty());
+        assert!(reset_args(&quotas, start + 7 * 86_400_000 + 1).is_empty());
     }
 }

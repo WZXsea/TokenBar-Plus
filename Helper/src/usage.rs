@@ -29,6 +29,29 @@ impl StatisticsTimeZone {
         })
     }
 
+    /// First real instant on or after this civil date. Some zones skip or
+    /// repeat midnight, so adjacent days need not be 86,400 seconds apart.
+    pub fn day_start_ms(self, date: NaiveDate) -> Option<i64> {
+        let midnight = date.and_hms_opt(0, 0, 0)?;
+        let utc_ms = midnight.and_utc().timestamp_millis();
+        if self == Self::Utc {
+            return Some(utc_ms);
+        }
+        if let Some(start) = Local.from_local_datetime(&midnight).earliest() {
+            return Some(start.timestamp_millis());
+        }
+        let (mut lo, mut hi) = (utc_ms - 86_400_000, utc_ms + 86_400_000);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.date_at_ms(mid)? < date {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    }
+
     pub fn snapshot_name(self) -> String {
         match self {
             Self::Utc => "UTC".to_string(),

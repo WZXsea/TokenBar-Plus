@@ -41,7 +41,8 @@ pub(super) fn record(
     };
     let sample_ms = quota.updated_at_ms;
     let used = window.used_percent;
-    if window.window_minutes != Some(WEEK_MINUTES)
+    if !window.usage_known
+        || window.window_minutes != Some(WEEK_MINUTES)
         || !(0.0..=100.0).contains(&used)
         || !((start_ms..end_ms).contains(&now_ms) && (start_ms..=now_ms).contains(&sample_ms))
     {
@@ -154,6 +155,7 @@ mod tests {
         let mut quota = Quota {
             weekly: Some(Window {
                 used_percent: used,
+                usage_known: true,
                 window_minutes: Some(WEEK_MINUTES),
                 resets_at_ms: Some(ms(end)),
             }),

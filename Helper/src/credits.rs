@@ -173,16 +173,7 @@ impl State {
         let cutoff = self.intervals.last().map_or(now, |r| now.min(r.end_ms));
         for offset in 0..7 {
             let date = zone.date_at_ms(end).ok_or("invalid statistics date")?;
-            // Find the first real instant of the civil day, even across DST or a skipped midnight.
-            let (mut lo, mut start) = (end - 2 * DAY, end);
-            while lo < start {
-                let mid = lo + (start - lo) / 2;
-                if zone.date_at_ms(mid) == Some(date) {
-                    start = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
+            let start = zone.day_start_ms(date).ok_or("invalid statistics date")?;
             let through = if offset == 0 { cutoff } else { end };
             let interval = self.intervals.iter().find(|r| r.end_ms >= start && r.start_ms <= through);
             let coverage = match interval {

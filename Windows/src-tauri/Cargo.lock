@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "tokenbar-windows"
-version = "0.1.0"
+version = "0.1.2-plus.1.dev"
 dependencies = [
  "cc",
  "chrono",

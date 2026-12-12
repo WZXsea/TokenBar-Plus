@@ -1,7 +1,91 @@
-use crate::{diagnostics, AppState};
+use crate::{
+    diagnostics,
+    taskbar::{panel_position, Rect},
+    AppState,
+};
 use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
-use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder};
+
+fn constrained(work: Rect, width: i32, height: i32, ratio: f64) -> (i32, i32) {
+    let scale = |v: i32, limit: i32| ((v as f64 * ratio).round() as i32).clamp(1, limit.max(1));
+    (scale(width, work.width()), scale(height, work.height()))
+}
+
+/// Use the destination monitor's work area and scale. A centered 760-point
+/// panel can otherwise extend underneath the taskbar on a 768-pixel display.
+pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<()> {
+    let monitor = match anchor {
+        Some(a) => window.monitor_from_point(
+            (a.left + a.right) as f64 / 2.0,
+            (a.top + a.bottom) as f64 / 2.0,
+        )?,
+        None => window.current_monitor()?,
+    };
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let area = monitor.work_area();
+    let work = Rect {
+        left: area.position.x,
+        top: area.position.y,
+        right: area.position.x + area.size.width as i32,
+        bottom: area.position.y + area.size.height as i32,
+    };
+    if work.width() <= 0 || work.height() <= 0 {
+        return Ok(());
+    }
+    let size = window.outer_size()?;
+    let scale = monitor.scale_factor();
+    let (width, height) = constrained(
+        work,
+        size.width as i32,
+        size.height as i32,
+        scale / window.scale_factor()?,
+    );
+    let (min_w, min_h) = constrained(work, 360, 520, scale);
+    let (width, height) = (width.max(min_w), height.max(min_h));
+    let pos = window.outer_position()?;
+    let (x, y) = match anchor {
+        Some(a) => panel_position(a, work, width, height),
+        None => (
+            pos.x.clamp(work.left, work.right - width),
+            pos.y.clamp(work.top, work.bottom - height),
+        ),
+    };
+    window.set_min_size(Some(PhysicalSize::new(min_w as u32, min_h as u32)))?;
+    if (x, y) != (pos.x, pos.y) {
+        window.set_position(PhysicalPosition::new(x, y))?;
+    }
+    if (width as u32, height as u32) != (size.width, size.height) {
+        window.set_size(PhysicalSize::new(width as u32, height as u32))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_or_scaled_monitors_leave_the_bottom_controls_visible() {
+        let work = Rect {
+            left: -1366,
+            top: 0,
+            right: 0,
+            bottom: 720,
+        };
+        assert_eq!(constrained(work, 384, 760, 1.0), (384, 720));
+        assert_eq!(constrained(work, 384, 760, 1.5), (576, 720));
+        assert_eq!(constrained(work, 360, 520, 1.5), (540, 720));
+        let anchor = Rect {
+            left: -160,
+            top: 720,
+            right: -95,
+            bottom: 768,
+        };
+        assert_eq!(panel_position(anchor, work, 576, 720), (-576, 0));
+    }
+}
 
 /// Recreate a lost panel on a worker thread; WebView2 creation can deadlock in an event handler.
 pub fn with_panel(app: &tauri::AppHandle, ready: impl FnOnce(WebviewWindow) + Send + 'static) {

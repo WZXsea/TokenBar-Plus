@@ -376,6 +376,7 @@ fn run_snapshot(config: SnapshotConfig) -> Result<(), Box<dyn Error>> {
             today,
             generated_at_ms,
             config.days,
+            config.statistics_time_zone,
         )
         .map_err(io::Error::other)?;
     }

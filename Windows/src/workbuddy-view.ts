@@ -3,10 +3,11 @@ import { el } from "./dom";
 import { dateKey, type Dashboard } from "./model";
 import { planBadge } from "./quota-view";
 import { createSandMotion, type SandFrame } from "./sand-motion";
+import { staticSandFrame } from "./sand-static";
 import { createSandRenderer } from "./sand-render";
 import { faceWipe, sandLeaders } from "./sand-visuals";
 import {
-  creditAmount, creditColor, creditGroupName, creditMotion, creditPercent, creditSources,
+  createCreditPairing, creditAmount, creditColor, creditDates, creditGroupName, creditPercent, creditSources,
   currentCredit, sameCreditScope, sandCounts, todayCredit, type CreditDay, type CreditSource, type SandCounts, type WorkBuddyCredits,
 } from "./workbuddy";
 
@@ -101,7 +102,7 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
   scene.append(glass, readouts);
   const leaders = sandLeaders(scene, canvas, face, spent);
   scene.append(leaders.layer);
-  const expiry = el("p", "muted small wb-expiry");
+  const expiry = el("div", "muted small wb-expiry");
   const ledger = el("div", "wb-ledger");
   const groups = el("details", "wb-groups");
   const groupSummary = el("summary", "quota-reset-summary");
@@ -121,10 +122,15 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
   let onscreen = false;
   let openedAt: number | undefined;
   let latest: WorkBuddyCredits | undefined;
-  let displayed: WorkBuddyCredits | undefined;
   let drawing: SandFrame | undefined;
+  let fallback: SandFrame | undefined;
+  let fallbackKey: string | undefined;
+  let physicsUnavailable = false;
+  let useFallback = false;
   let quantities: SandCounts | undefined;
-  let pending: { baseline: WorkBuddyCredits; timer: ReturnType<typeof setTimeout> } | undefined;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewedPending = false;
+  const pairing = createCreditPairing();
   let showingParts = false;
   let enter = true;
   let headerKey = "", creditKey = "", appearanceKey = "", accountScope: string | undefined;
@@ -139,13 +145,18 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
   const motion = createSandMotion(request => invoke<ArrayBuffer>("sand_frame", { request }), frame => {
     if (openedAt === undefined) return;
     sandStatus.textContent = "";
+    physicsUnavailable = false;
+    useFallback = false;
     drawing = frame;
     paint();
   }, () => {
     if (openedAt === undefined) return;
-    sandStatus.textContent = "沙漏暂时无法显示。积分数值已保留。";
-    drawing = undefined;
-    quantities = undefined;
+    physicsUnavailable = true;
+    sandStatus.textContent = "沙漏暂用静态显示，轻碰可重试。";
+    if (!drawing && latest) {
+      showStatic(sandCounts(latest, Date.now()));
+      useFallback = true;
+    }
     paint();
   });
 
@@ -159,13 +170,21 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
   }
   function paint() {
     if (details.hidden) return;
-    const anchors = drawSand(drawing, sourceRows, dark(), partial());
+    const anchors = drawSand(useFallback ? fallback : drawing ?? fallback, sourceRows, dark(), partial());
     leaders.update(anchors, enter && !reduceMotion.matches && openedAt !== undefined);
     if (anchors.upper || anchors.lower) enter = false;
   }
-  function clearWaiting() {
-    if (pending) clearTimeout(pending.timer);
-    pending = undefined;
+  function clearPreview() {
+    clearTimeout(previewTimer);
+    previewTimer = undefined;
+    previewedPending = false;
+  }
+  function showStatic(target: SandCounts) {
+    const key = target.upperCount + ":" + target.lowerCount;
+    if (key !== fallbackKey) {
+      fallback = staticSandFrame(target);
+      fallbackKey = key;
+    }
   }
   function setShowingParts(value: boolean, animated: boolean) {
     showingParts = value && sourceRows.length > 0;
@@ -177,40 +196,53 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
     face.setAttribute("aria-pressed", String(showingParts));
     face.title = !sourceRows.length ? "暂无可核实的积分构成" : showingParts ? "点击切回总额" : "点击查看各来源的余额和占比";
   }
-  function settle(next: WorkBuddyCredits, now: number, transfer = false) {
-    displayed = next;
+  function settle(next: WorkBuddyCredits, now: number, before?: WorkBuddyCredits) {
     const target = sandCounts(next, now);
+    if (!drawing) showStatic(target);
     if (openedAt === undefined) return;
-    const from = quantities;
+    const shown = quantities;
+    const changed = shown?.upperCount !== target.upperCount || shown?.lowerCount !== target.lowerCount;
     quantities = target;
-    if (transfer && from && from.upperCount + from.lowerCount === target.upperCount + target.lowerCount && from.lowerCount < target.lowerCount) {
+    if (physicsUnavailable) {
+      if (!drawing || changed) {
+        showStatic(target);
+        useFallback = true;
+      }
+      paint();
+      return;
+    }
+    const from = before && sandCounts(before, now);
+    if (from && from.upperCount + from.lowerCount === target.upperCount + target.lowerCount && from.lowerCount < target.lowerCount) {
+      if (shown?.lowerCount !== from.lowerCount || shown?.upperCount !== from.upperCount) motion.still(from);
       motion.flow(from, target);
-    } else if (from?.upperCount !== target.upperCount || from?.lowerCount !== target.lowerCount) {
+    } else if (changed) {
       motion.still(target);
     } else {
       paint();
     }
   }
   function observe(next: WorkBuddyCredits, now: number) {
-    const prior = pending?.baseline ?? displayed;
-    const decision = prior && openedAt !== undefined && !reduceMotion.matches && connected
-      ? creditMotion(prior, next, openedAt, now) : "still";
-    if (decision === "wait") {
-      if (!pending && prior) {
-        pending = { baseline: prior, timer: setTimeout(() => {
-          clearWaiting();
+    const eligible = !reduceMotion.matches && connected ? openedAt : undefined;
+    const result = pairing.observe(next, eligible, now);
+    if (result.motion === "wait") {
+      if (!previewedPending && previewTimer === undefined) {
+        previewTimer = setTimeout(() => {
+          previewTimer = undefined;
+          previewedPending = true;
           if (latest) settle(latest, Date.now());
-        }, 2000) };
+        }, 2000);
       }
       return;
     }
-    clearWaiting();
-    settle(next, now, decision === "flow");
+    clearPreview();
+    settle(next, now, result.motion === "flow" ? result.before : undefined);
   }
   function suspend(resetFace = false) {
     openedAt = undefined;
     quantities = undefined;
-    clearWaiting();
+    clearPreview();
+    pairing.reset();
+    physicsUnavailable = false;
     leaders.stop();
     motion.release();
     if (resetFace && showingParts) setShowingParts(false, false);
@@ -224,13 +256,16 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
     }
     if (openedAt === undefined && latest) {
       openedAt = Date.now();
+      pairing.reset(latest);
       settle(latest, openedAt);
     }
   }
 
   glass.addEventListener("click", () => {
     if (openedAt === undefined || !latest) return;
-    if (!quantities) {
+    if (physicsUnavailable) {
+      physicsUnavailable = false;
+      quantities = undefined;
       motion.release();
       settle(latest, Date.now());
     }
@@ -283,10 +318,14 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
       number(creditAmount(day?.coverage === "unknown" ? null : day?.amount), "wb-spent-number"));
     if (day?.coverage !== "unknown" && day?.amount != null) spent.append(el("span", "muted", "积分"));
     spent.title = "按统计时区归日的官网扣费";
-    const soonest = credit.groups.filter(group => group.remaining > 0 && (group.expiresAtMs ?? 0) > now)
-      .sort((a, b) => a.expiresAtMs! - b.expiresAtMs!)[0];
-    expiry.textContent = soonest ? creditGroupName(soonest.name) + " · 最近到期 " + formatTime(soonest.expiresAtMs!, credit.timeZone) : "";
-    expiry.hidden = !soonest;
+    const dates = creditDates(credit.groups, now);
+    expiry.replaceChildren();
+    if (dates.expiry) expiry.append(el("p", "", creditGroupName(dates.expiry.name) + " · 最近到期 " + formatTime(dates.expiry.expiresAtMs!, credit.timeZone)));
+    if (dates.refresh) {
+      const label = dates.refresh.dateLabel?.includes("续订") ? "下次续订 " : "下次刷新 ";
+      expiry.append(el("p", "", creditGroupName(dates.refresh.name) + " · " + label + formatTime(dates.refresh.expiresAtMs!, credit.timeZone)));
+    }
+    expiry.hidden = !expiry.childElementCount;
 
     const { days, today } = ledgerDates(credit, now);
     const ledgerHead = el("div", "section-title");
@@ -366,7 +405,9 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
         suspend(true);
         enter = true;
         drawing = undefined;
-        displayed = undefined;
+        fallback = undefined;
+        fallbackKey = undefined;
+        useFallback = false;
         accountScope = credit?.accountScope;
         groups.open = false;
         drawSand(undefined, [], dark(), false);
@@ -376,7 +417,8 @@ export function createWorkBuddyPanel(notify: (error: unknown) => void) {
       if (!credit) {
         suspend(true);
         drawing = undefined;
-        displayed = undefined;
+        fallback = undefined;
+        fallbackKey = undefined;
         creditKey = "";
         return;
       }

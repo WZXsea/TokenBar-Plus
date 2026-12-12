@@ -600,7 +600,13 @@ mod cache_tests {
         assert_eq!(child_message.output_preview.as_deref(), Some("bounded answer preview"));
         let repriced = parse_local_codex_messages(options.clone(), &CodexPricing::with_fast_pricing(FastPricingBasis::ChatGptSubscription)).unwrap();
         assert_ne!(repriced[0].cost, changed[0].cost);
-        let day_two = parse_local_codex_messages(LocalParseOptions { since: Some("2026-01-02".to_string()), until: Some("2026-01-02".to_string()), ..options.clone() }, &pricing).unwrap();
+        // Local parsers filter on the host's calendar before the snapshot applies
+        // its selected statistics zone. UTC noon is tomorrow in UTC+12 through +14.
+        let local_day = crate::StatisticsTimeZone::Local
+            .date_at_ms(chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:03Z").unwrap().timestamp_millis())
+            .unwrap()
+            .to_string();
+        let day_two = parse_local_codex_messages(LocalParseOptions { since: Some(local_day.clone()), until: Some(local_day), ..options.clone() }, &pricing).unwrap();
         assert_eq!(day_two.len(), 1);
         assert_eq!(day_two[0].tokens.input, 10);
 

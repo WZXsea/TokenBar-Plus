@@ -150,7 +150,7 @@ async fn scan(
         match result {
             Ok(snapshot) => {
                 dashboard.snapshot = Some(Arc::new(snapshot));
-                dashboard.speeds = reports.unwrap_or_default();
+                dashboard.speeds = Arc::new(reports.unwrap_or_default());
                 dashboard.error = None;
             }
             Err(error) => dashboard.error = Some(error),

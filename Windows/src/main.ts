@@ -13,6 +13,7 @@ import { planBadge, quotaBody } from "./quota-view";
 import { sectionEditor } from "./layout-settings";
 import { pricingEditor } from "./pricing-settings";
 import { createWorkBuddyPanel } from "./workbuddy-view";
+import { yearHistoryDelay, yearHistoryKey, type YearHistoryKey, type YearHistoryResult } from "./year-history";
 import "./style.css";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -25,7 +26,9 @@ let renderedPlatform: Platform | undefined;
 let selectedSession: string | undefined;
 let sessionReturnView: "dashboard" | "sessions" = "dashboard";
 let chartRange: HistoryRange = 7;
-let yearHistory: { key: string; pending?: true; snapshot?: Snapshot; error?: string } | undefined;
+let yearHistory: YearHistoryResult | undefined;
+let yearRequest: YearHistoryKey | undefined;
+let yearReloadTimer: ReturnType<typeof setTimeout> | undefined;
 const hiddenHistoryModels = new Map<Platform, Set<string>>();
 const inspectedDates = new Map<string, string>();
 const pinnedDates = new Map<string, string>();
@@ -329,12 +332,13 @@ function recentSection(sessions: Session[], recentLimit: number) {
 function releaseSummary(release: NonNullable<Dashboard["update"]>, showNotes: boolean) {
   const notice = el("div", "release-summary");
   const label = el("strong", "", release.tag + " 可更新");
-  label.title = release.assetName;
   const link = button("查看发行说明", () => invoke("open_release", { tag: release.tag }), "small");
   link.dataset.focusId = "release";
-  const heading = el("div", "section-title");
-  heading.append(label, link);
-  notice.append(heading);
+  const download = button("下载 Windows x64 安装包", () => invoke("open_update_asset", { tag: release.tag }), "small");
+  download.dataset.focusId = "download";
+  const actions = el("div", "release-actions");
+  actions.append(download, link);
+  notice.append(label, el("p", "release-asset muted small", release.assetName), actions);
   if (showNotes && release.notes.trim()) notice.append(el("p", "release-notes muted small", release.notes));
   return notice;
 }
@@ -346,11 +350,12 @@ function updateSettingsStatus() {
   if (status.textContent !== message) status.textContent = message;
   const release = app.querySelector("[data-update-release]");
   const latest = data?.update;
-  if (release && release.firstElementChild?.getAttribute("data-release-tag") !== latest?.tag) {
+  const releaseKey = latest ? JSON.stringify([latest.tag, latest.assetName, latest.notes]) : undefined;
+  if (release && release.firstElementChild?.getAttribute("data-release-tag") !== releaseKey) {
     release.replaceChildren();
-    if (latest) {
+    if (latest && releaseKey) {
       const summary = releaseSummary(latest, true);
-      summary.dataset.releaseTag = latest.tag;
+      summary.dataset.releaseTag = releaseKey;
       release.append(summary);
     }
   }
@@ -385,24 +390,32 @@ function sessionsView(): HTMLElement {
   return main;
 }
 
-function yearCacheKey() {
-  return JSON.stringify([data?.snapshot?.timezone, data?.snapshot?.days.at(-1)?.date, data?.settings.statisticsTimeZone, data?.settings.customPricing]);
+function stopYearReload() {
+  clearTimeout(yearReloadTimer);
+  yearReloadTimer = undefined;
 }
 
 function loadYearHistory() {
-  const key = yearCacheKey();
-  if (yearHistory?.key === key) return;
-  const request = { key, pending: true as const };
-  yearHistory = request;
+  stopYearReload();
+  const now = Date.now();
+  const key = yearHistoryKey(data, statisticsTimeZone(), now);
+  const cached = yearHistory?.scope === key.scope ? yearHistory : undefined;
+  if (yearRequest) return cached;
+  const delay = yearHistoryDelay(key, cached, now);
+  if (delay) {
+    if (panelOpen && !document.hidden) yearReloadTimer = setTimeout(render, delay);
+    return cached;
+  }
+  yearRequest = key;
   void invoke<Snapshot>("get_year_history").then(snapshot => {
-    if (yearHistory !== request) return;
-    yearHistory = { key, snapshot };
-    if (view === "dashboard" && chartRange === 12) render();
+    yearHistory = { ...key, checkedAt: Date.now(), snapshot };
   }).catch(error => {
-    if (yearHistory !== request) return;
-    yearHistory = { key, error: String(error) };
+    yearHistory = { ...key, checkedAt: Date.now(), snapshot: cached?.snapshot, error: String(error) };
+  }).finally(() => {
+    yearRequest = undefined;
     if (view === "dashboard" && chartRange === 12) render();
   });
+  return cached;
 }
 
 function activityChart(days: Day[]): HTMLElement {
@@ -423,9 +436,8 @@ function activityChart(days: Day[]): HTMLElement {
     control.setAttribute("aria-pressed", String(selected));
     toggle.append(control);
   }
+  const status = range === 12 ? loadYearHistory() : undefined;
   if (range === 12) {
-    loadYearHistory();
-    const status = yearHistory;
     if (!status?.snapshot) {
       card.append(sectionTitle("使用记录", el("span", "muted small", "本机")), toggle);
       const message = el("p", status?.error ? "notice" : "muted small",
@@ -436,7 +448,7 @@ function activityChart(days: Day[]): HTMLElement {
     }
     days = sourceFor(status.snapshot, chartPlatform)?.days ?? [];
   }
-  const lastDay = range === 12 ? yearHistory?.snapshot?.days.at(-1)?.date : undefined;
+  const lastDay = status?.snapshot?.days.at(-1)?.date;
   const visible = historyBars(days, range, lastDay);
   const models = historyModels(visible).filter(([, count]) => count > 0);
   const hidden = hiddenHistoryModels.get(chartPlatform) ?? new Set<string>();
@@ -448,6 +460,10 @@ function activityChart(days: Day[]): HTMLElement {
   const readout = el("strong", "range-total", compact(total) + " Token");
   if (range === 12) readout.title = "近 12 个月 · 本机";
   card.append(sectionTitle("使用记录", readout), toggle);
+  if (status?.error && !yearRequest) {
+    card.append(el("p", "notice", "年度记录刷新失败，当前显示上次数据。"),
+      button("重试", () => { yearHistory = undefined; render(); }, "small"));
+  }
 
   const legend = el("div", "history-legend speed-filters");
   legend.setAttribute("role", "group");
@@ -840,6 +856,7 @@ function reconcilePanels(main: HTMLElement, panels: HTMLElement[]) {
 }
 
 function render() {
+  stopYearReload();
   if (!enabledPlatforms(data?.settings).includes(platform)) platform = "codex";
   document.documentElement.dataset.theme = data?.settings.theme ?? "system";
   document.documentElement.dataset.provider = platform;
@@ -847,7 +864,7 @@ function render() {
   if (accent && /^#[a-f0-9]{6}$/i.test(accent)) document.documentElement.style.setProperty("--accent", accent);
   else document.documentElement.style.removeProperty("--accent");
   const current = app.querySelector("main");
-  const changingPage = renderedView !== view || renderedPlatform !== platform || !current;
+  const changingPage = renderedView !== view || view !== "settings" && renderedPlatform !== platform || !current;
   if (changingPage && current && renderedView && renderedPlatform) {
     scrollPositions.set(renderedView + ":" + renderedPlatform, current.scrollTop);
   }
@@ -905,17 +922,29 @@ async function hidePanel() {
 }
 function setPanelOpen(open: boolean) {
   panelOpen = open;
+  if (!open) stopYearReload();
   creditsPanel?.setOpen(open && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) creditsPanel?.setOpen(false);
-  else creditsPanel?.setOpen(panelOpen && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
+  if (document.hidden) {
+    stopYearReload();
+    creditsPanel?.setOpen(false);
+  } else {
+    creditsPanel?.setOpen(panelOpen && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
+    if (panelOpen && view === "dashboard" && chartRange === 12) render();
+  }
 });
 window.addEventListener("pagehide", () => setPanelOpen(false));
 render();
 async function start() {
+  async function consumeSettingsRequest() {
+    if (await invoke<boolean>("consume_settings_request") && view !== "settings") {
+      view = "settings";
+      render();
+    }
+  }
+  await listen("open-settings", () => { void consumeSettingsRequest().catch(notify); });
   await listen<Dashboard>("dashboard-updated", event => update(event.payload));
-  await listen("open-settings", () => { view = "settings"; render(); });
   await listen<Platform>("open-platform", event => {
     platform = event.payload; view = "dashboard"; allDevices = !!data?.settings.syncEnabled && (data.settings.syncAllDevices ?? true); render();
   });
@@ -936,7 +965,8 @@ async function start() {
   });
   platform = await invoke<Platform>("get_active_platform");
   await readDashboard();
-  if (data) render();
+  await consumeSettingsRequest().catch(notify);
+  if (data && view === "dashboard") render();
   const open = await getCurrentWindow().isVisible().catch(() => false);
   if (open && !panelLifecycleEvent) setPanelOpen(true);
 }

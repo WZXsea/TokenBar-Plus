@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSandMotion, decodeSandFrame, type SandRequest } from "./sand-motion";
-import { creditAmount, creditMotion, creditSources, sandCounts, todayCredit, type WorkBuddyCredits } from "./workbuddy";
+import { staticSandFrame, bulbHalfWidth } from "./sand-static";
+import { createCreditPairing, creditDates, creditAmount, creditMotion, creditSources, sandCounts, todayCredit, type WorkBuddyCredits } from "./workbuddy";
 
 const start = Date.parse("2026-12-12T00:00:00Z");
 const openedAt = start + 100_000, now = openedAt + 10_000;
@@ -108,5 +109,71 @@ describe("sand frame protocol", () => {
     await Promise.resolve();
     expect(render).toHaveBeenCalledTimes(3);
     expect(unavailable).not.toHaveBeenCalled();
+  });
+});
+
+describe("delayed WorkBuddy ledger and scheduled dates", () => {
+  it("pairs a late complete ledger once even after partial pagination", () => {
+    const pendingBalance = { ...after, ledgerAsOfMs: before.ledgerAsOfMs, days: before.days };
+    for (const lag of [3_000, 30_000]) {
+      const pairing = createCreditPairing();
+      pairing.reset(before);
+      expect(pairing.observe(pendingBalance, openedAt, openedAt + 1100).motion).toBe("wait");
+      const pagination = { ...pendingBalance, days: [{ ...after.days[0], coverage: "partial" as const }] };
+      expect(pairing.observe(pagination, openedAt, openedAt + 2500).motion).toBe("wait");
+      const late = { ...after, ledgerAsOfMs: after.sampledAtMs + lag };
+      expect(pairing.observe(late, openedAt, late.ledgerAsOfMs)).toEqual({ motion: "flow", before });
+      expect(pairing.observe(late, openedAt, late.ledgerAsOfMs + 1).motion).toBe("still");
+      pairing.observe(before, openedAt, late.ledgerAsOfMs + 2);
+      const replay = { ...late, ledgerAsOfMs: late.ledgerAsOfMs + 3 };
+      expect(pairing.observe(replay, openedAt, replay.ledgerAsOfMs).motion).toBe("still");
+    }
+  });
+  it("reports expiries separately from renewals and ignores dates without labels", () => {
+    const group = (name: string, expiresAtMs: number, dateLabel: string | null) => ({ name, expiresAtMs, dateLabel, remaining: 1 });
+    const renewal = group("套餐", now + 10, "下次续订");
+    const expiry = group("购买", now + 30, "最近到期");
+    expect(creditDates([renewal, expiry, group("已失效", now - 10, "到期"), group("未知", now + 2, null)], now))
+      .toEqual({ expiry, refresh: renewal });
+  });
+});
+
+describe("static fallback", () => {
+  it("fills each chamber's correct ratio and preserves the artwork boundaries", () => {
+    for (const upperCount of [0, 1, 4808, 5389, 5390]) {
+      const lowerCount = 5390 - upperCount;
+      const frame = staticSandFrame({ upperCount, lowerCount });
+      let lower = 0;
+      for (let index = 0; index < frame.count; index++) {
+        const offset = index * 16;
+        const x = frame.grains.getFloat32(offset, true);
+        const y = frame.grains.getFloat32(offset + 4, true);
+        const radius = frame.grains.getFloat32(offset + 8, true);
+        const isLower = frame.grains.getUint8(offset + 14);
+        if (isLower) lower++;
+        if (!(x - radius > 52 - bulbHalfWidth(y) && x + radius < 52 + bulbHalfWidth(y) && y >= 17 && y < 109)) {
+          throw new Error("Grain outside artwork: " + [x, y, radius].join(", "));
+        }
+      }
+      expect(lower).toBe(lowerCount);
+      expect(frame.count).toBe(5390);
+      expect(frame.active).toBe(false);
+    }
+  });
+  it("cancels queued dynamic commands after native initialization fails", async () => {
+    const requests: SandRequest[] = [];
+    const unavailable = vi.fn();
+    const driver = createSandMotion(async request => {
+      requests.push(request);
+      throw new Error("test unavailable");
+    }, vi.fn(), unavailable);
+    const from = { upperCount: 4808, lowerCount: 582 };
+    const to = { upperCount: 4500, lowerCount: 890 };
+    driver.still(from);
+    driver.flow(from, to);
+    driver.tap();
+    await Promise.resolve();
+    expect(requests.map(item => item.action)).toEqual(["still"]);
+    expect(unavailable).toHaveBeenCalledTimes(1);
   });
 });

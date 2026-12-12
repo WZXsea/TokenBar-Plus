@@ -140,3 +140,46 @@ export function creditMotion(previous: WorkBuddyCredits, incoming: WorkBuddyCred
   if (drop === 0 && charge > 0 && newLedger) return "wait";
   return "still";
 }
+
+export function creditDates(groups: CreditGroup[], now: number) {
+  const scheduled = groups.filter(group => group.remaining > 0 && (group.expiresAtMs ?? 0) > now)
+    .sort((a, b) => a.expiresAtMs! - b.expiresAtMs!);
+  const expiry = scheduled.find(group => group.dateLabel?.includes("到期"));
+  const refresh = scheduled.find(group => !group.dateLabel?.includes("到期") && /刷新|续订/.test(group.dateLabel ?? ""));
+  return { expiry, refresh };
+}
+
+export function createCreditPairing() {
+  let previous: WorkBuddyCredits | undefined;
+  let waiting: WorkBuddyCredits | undefined;
+  let confirmedAmount: number | null = null;
+  return {
+    reset(credit?: WorkBuddyCredits) {
+      previous = credit;
+      waiting = undefined;
+      confirmedAmount = null;
+    },
+    observe(incoming: WorkBuddyCredits, openedAt: number | undefined, now: number) {
+      const before = waiting ?? previous;
+      previous = incoming;
+      if (before && !sameCreditScope(before, incoming)) confirmedAmount = null;
+      let decision = before && openedAt !== undefined ? creditMotion(before, incoming, openedAt, now) : "still";
+      if (decision === "still" && before && openedAt !== undefined && sameCreditScope(before, incoming) &&
+          ledgerAmount(todayCredit(before, now)) !== null && currentCredit(incoming, now) &&
+          ledgerAmount(todayCredit(incoming, now)) === null &&
+          incoming.remaining < before.remaining && incoming.sampledAtMs > Math.max(openedAt, before.sampledAtMs)) {
+        // Pagination may deliver an intermediate partial ledger while a verified balance change is waiting.
+        decision = "wait";
+      }
+      waiting = decision === "wait" ? before : undefined;
+      if (decision === "flow" && before) {
+        const amount = ledgerAmount(todayCredit(incoming, now))!;
+        if (confirmedAmount == null || amount > confirmedAmount) {
+          confirmedAmount = amount;
+          return { motion: "flow" as const, before };
+        }
+      }
+      return { motion: decision === "wait" ? "wait" as const : "still" as const };
+    },
+  };
+}

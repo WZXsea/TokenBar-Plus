@@ -10,8 +10,14 @@ mod weekly_days;
 #[serde(rename_all = "camelCase")]
 pub struct Window {
     pub used_percent: f64,
+    #[serde(default = "usage_known_by_default")]
+    pub usage_known: bool,
     pub window_minutes: Option<i64>,
     pub resets_at_ms: Option<i64>,
+}
+
+fn usage_known_by_default() -> bool {
+    true
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +94,7 @@ fn codex_window(value: &Value) -> Option<Window> {
                 .or_else(|| value.get("used_percent"))?,
         )?
         .clamp(0.0, 100.0),
+        usage_known: true,
         window_minutes: value
             .get("windowDurationMins")
             .or_else(|| value.get("windowDurationMinutes"))
@@ -134,22 +141,26 @@ pub fn parse_codex(result: &Value) -> Result<Quota, String> {
         .find_map(plan_text),
         ..Default::default()
     };
-    for (keys, fallback_weekly) in [
-        (["primary", "primary_window"], false),
-        (["secondary", "secondary_window"], true),
-    ] {
-        if let Some(window) = field(limits, &keys).and_then(codex_window) {
-            let weekly = match window.window_minutes {
-                Some(10080) => true,
-                Some(300) => false,
-                _ => fallback_weekly,
-            };
-            if weekly {
-                quota.weekly = Some(window);
-            } else {
-                quota.session = Some(window);
-            }
+    let mut primary = field(limits, &["primary", "primary_window"]).and_then(codex_window);
+    let mut secondary = field(limits, &["secondary", "secondary_window"]).and_then(codex_window);
+    for candidate in [&mut primary, &mut secondary] {
+        let window = match candidate.as_ref().and_then(|window| window.window_minutes) {
+            Some(10_080) => &mut quota.weekly,
+            Some(300) => &mut quota.session,
+            _ => continue,
+        };
+        if let Some(defined) = candidate.take() {
+            window.get_or_insert(defined);
         }
+    }
+    if quota.session.is_none() {
+        quota.session = primary.take();
+    }
+    if quota.weekly.is_none() {
+        quota.weekly = secondary.take().or(primary);
+    }
+    if quota.session.is_none() {
+        quota.session = secondary;
     }
     if quota.session.is_none() && quota.weekly.is_none() {
         return Err("当前 Codex 账户未提供额度窗口。".into());
@@ -255,7 +266,7 @@ async fn codex_limits(settings: &Settings) -> Result<Quota, String> {
     let stdout = child.stdout.take().ok_or("Codex 输出不可用。")?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let mut reader = BufReader::new(stdout);
-        stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"tokenbar\",\"version\":\"0.1.0\"}}}\n")
+        stdin.write_all(concat!("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"tokenbar\",\"version\":\"", env!("CARGO_PKG_VERSION"), "\"}}}\n").as_bytes())
             .await.map_err(|_| "Codex 初始化失败。")?;
         let mut initialized = false;
         loop {
@@ -411,6 +422,7 @@ fn parse_claude(payload: &Value) -> Result<Quota, String> {
         let value = payload.get(key)?;
         Some(Window {
             used_percent: number(&value["utilization"])?.clamp(0.0, 100.0),
+            usage_known: true,
             window_minutes: Some(minutes),
             resets_at_ms: date(&value["resets_at"]),
         })
@@ -449,38 +461,75 @@ async fn grok(settings: &Settings) -> Result<Quota, String> {
     file.read_to_end(&mut bytes)
         .await
         .map_err(|_| "无法读取 Grok 日志。")?;
-    let record = bytes
+    let records = bytes
         .split(|b| *b == b'\n')
         .rev()
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|v| v["msg"] == "billing: fetched credits config")
-        .ok_or("Grok 日志中没有近期额度，请运行 /usage。")?;
-    parse_grok(&record)
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+    parse_grok(records, chrono::Utc::now().timestamp_millis())
 }
-fn parse_grok(record: &Value) -> Result<Quota, String> {
-    let config = &record["ctx"]["config"];
-    let used = number(&config["creditUsagePercent"])
+fn grok_reset(config: &Value) -> Option<i64> {
+    date(&config["currentPeriod"]["end"]).or_else(|| date(&config["billingPeriodEnd"]))
+}
+
+fn grok_usage(config: &Value) -> Option<f64> {
+    number(&config["creditUsagePercent"])
         .or_else(|| {
             let limit = number(&config["monthlyLimit"]["val"])?;
-            if limit <= 0.0 {
-                return None;
-            }
+            (limit > 0.0).then_some(())?;
             Some(number(&config["used"]["val"])? / limit * 100.0)
         })
-        .ok_or("Grok 额度数据无效。")?;
-    let end = date(&config["currentPeriod"]["end"]).or_else(|| date(&config["billingPeriodEnd"]));
-    let minutes = end
-        .zip(date(&config["currentPeriod"]["start"]))
-        .map(|(end, start)| (end - start) / 60000)
-        .filter(|v| *v > 0);
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 100.0))
+}
+
+fn parse_grok(records: impl IntoIterator<Item = Value>, now: i64) -> Result<Quota, String> {
+    let mut records = records.into_iter().filter(|record| {
+        record["msg"] == "billing: fetched credits config" && record["ctx"]["config"].is_object()
+    });
+    let record = records
+        .next()
+        .ok_or("Grok 日志中没有近期额度，请运行 /usage。")?;
+    let config = &record["ctx"]["config"];
+    let end = grok_reset(config);
+    let mut used = grok_usage(config);
+    if let Some(end) = end.filter(|_| used.is_none()) {
+        for earlier in records {
+            let config = &earlier["ctx"]["config"];
+            let Some(reset) = grok_reset(config) else {
+                continue;
+            };
+            if reset.abs_diff(end) > 1000 {
+                break;
+            }
+            used = grok_usage(config);
+            if used.is_some() {
+                break;
+            }
+        }
+    }
+    if used.is_none() && end.is_none() {
+        return Err("Grok 额度数据无效。".into());
+    }
+    let period = &config["currentPeriod"];
+    let minutes = date(&period["end"])
+        .zip(date(&period["start"]))
+        .filter(|(end, start)| end > start)
+        .map(|(end, start)| ((end - start) as f64 / 60_000.0).round() as i64)
+        .or_else(|| {
+            period["type"]
+                .as_str()
+                .filter(|kind| kind.to_ascii_lowercase().contains("weekly"))
+                .map(|_| 10_080)
+        });
     Ok(Quota {
         session: None,
         weekly: Some(Window {
-            used_percent: used.clamp(0.0, 100.0),
+            used_percent: used.unwrap_or_default(),
+            usage_known: used.is_some(),
             window_minutes: minutes,
             resets_at_ms: end,
         }),
-        updated_at_ms: date(&record["ts"]).unwrap_or(0),
+        updated_at_ms: date(&record["ts"]).unwrap_or(now),
         ..Default::default()
     })
 }
@@ -564,6 +613,7 @@ fn parse_antigravity(payload: &Value) -> Result<Quota, String> {
         let remaining = number(&bucket["remainingFraction"])?.clamp(0.0, 1.0);
         Some(Window {
             used_percent: (1.0 - remaining) * 100.0,
+            usage_known: true,
             window_minutes: Some(minutes),
             resets_at_ms: date(&bucket["resetTime"]),
         })
@@ -759,12 +809,85 @@ mod tests {
     fn missing_quota_is_not_zero_usage() {
         assert!(parse_codex(&json!({"rateLimits": {}})).is_err());
         assert!(parse_claude(&json!({})).is_err());
-        assert!(
-            parse_grok(&json!({"ctx":{"config":{"monthlyLimit":{"val":0},"used":{"val":3}}}}))
-                .is_err()
-        );
+        assert!(parse_grok(
+            [grok_record(
+                json!({"monthlyLimit":{"val":0},"used":{"val":3}})
+            )],
+            0
+        )
+        .is_err());
         assert!(parse_antigravity(&json!({})).is_err());
         assert!(parse_antigravity(&json!({"response":{"groups":[]}})).is_err());
+    }
+
+    #[test]
+    fn codex_keeps_explicit_windows_and_assigns_unknown_windows_to_the_vacancy() {
+        let parse = |primary, secondary| {
+            parse_codex(&json!({"rateLimits": {"primary": primary, "secondary": secondary}}))
+                .unwrap()
+        };
+        let primary_weekly = parse(
+            json!({"usedPercent": 12, "windowDurationMins": 10080}),
+            json!({"usedPercent": 30}),
+        );
+        assert_eq!(primary_weekly.weekly.unwrap().used_percent, 12.0);
+        assert_eq!(primary_weekly.session.unwrap().used_percent, 30.0);
+        let secondary_session = parse(
+            json!({"usedPercent": 12}),
+            json!({"usedPercent": 30, "windowDurationMins": 300}),
+        );
+        assert_eq!(secondary_session.weekly.unwrap().used_percent, 12.0);
+        assert_eq!(secondary_session.session.unwrap().used_percent, 30.0);
+        let duplicate = parse(
+            json!({"usedPercent": 12, "windowDurationMins": 10080}),
+            json!({"usedPercent": 30, "windowDurationMins": 10080}),
+        );
+        assert_eq!(duplicate.weekly.unwrap().used_percent, 12.0);
+        assert!(duplicate.session.is_none());
+        assert!(
+            serde_json::from_value::<Window>(json!({"usedPercent": 1}))
+                .unwrap()
+                .usage_known
+        );
+    }
+
+    fn grok_record(config: Value) -> Value {
+        json!({"msg": "billing: fetched credits config", "ctx": {"config": config}})
+    }
+
+    #[test]
+    fn grok_backfills_usage_only_within_the_latest_billing_cycle() {
+        let mut fresh = grok_record(json!({"currentPeriod": {
+            "type": "WEEKLY", "end": "2026-12-19T17:00:00Z"
+        }}));
+        fresh["ts"] = json!("2026-12-12T18:00:00Z");
+        let same = grok_record(
+            json!({"billingPeriodEnd": "2026-12-19T17:00:00.500Z", "creditUsagePercent": 25}),
+        );
+        let different = grok_record(
+            json!({"billingPeriodEnd": "2026-12-12T17:00:00Z", "creditUsagePercent": 88}),
+        );
+        let undated = grok_record(json!({"creditUsagePercent": 77}));
+        let quota = parse_grok(
+            [fresh.clone(), undated, same.clone(), different.clone()],
+            87,
+        )
+        .unwrap();
+        let window = quota.weekly.unwrap();
+        assert!(window.usage_known);
+        assert_eq!(window.used_percent, 25.0);
+        assert_eq!(window.window_minutes, Some(10080));
+        assert_eq!(
+            window.resets_at_ms,
+            date(&fresh["ctx"]["config"]["currentPeriod"]["end"])
+        );
+        assert_eq!(Some(quota.updated_at_ms), date(&fresh["ts"]));
+
+        let quota = parse_grok([fresh, different, same], 87).unwrap();
+        assert_eq!(
+            serde_json::to_value(quota).unwrap()["weekly"]["usageKnown"],
+            false
+        );
     }
     #[test]
     fn optional_claude_windows_remain_absent() {

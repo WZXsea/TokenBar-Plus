@@ -239,27 +239,29 @@ impl Rotation {
 
 impl Model {
     pub(super) fn visible_indices(&self, count: usize, now_ms: i64) -> Vec<usize> {
-        if count == 1 && self.segments.len() > 1 {
-            let most_recent = self
-                .segments
-                .iter()
-                .enumerate()
-                .filter(|(_, segment)| segment.active(now_ms))
-                .max_by_key(|(index, segment)| {
-                    (segment.latest_main_ended_at_ms, std::cmp::Reverse(*index))
-                });
-            return vec![most_recent.map_or(0, |(index, _)| index)];
+        let mut indices: Vec<_> = (0..self.segments.len()).collect();
+        if count < indices.len() {
+            indices.sort_by_key(|&index| {
+                let ended = self.segments[index].active_ended_at(now_ms);
+                (std::cmp::Reverse(ended), index)
+            });
+            indices.truncate(count);
+            indices.sort_unstable();
         }
-        (0..count.min(self.segments.len())).collect()
+        indices
     }
 }
 
 impl Segment {
-    fn active(&self, now_ms: i64) -> bool {
-        self.latest_main_ended_at_ms.is_some_and(|ended| {
+    fn active_ended_at(&self, now_ms: i64) -> Option<i64> {
+        self.latest_main_ended_at_ms.filter(|&ended| {
             let age = now_ms.saturating_sub(ended);
             (0..ACTIVE_MS).contains(&age)
         })
+    }
+
+    fn active(&self, now_ms: i64) -> bool {
+        self.active_ended_at(now_ms).is_some()
     }
 
     pub(super) fn needs_timer(&self, now_ms: i64, sparkline: bool) -> bool {
@@ -366,7 +368,8 @@ pub(super) fn compact(value: i64) -> String {
 }
 
 fn remaining(window: Option<&crate::quota::Window>) -> Option<String> {
-    let used = window?.used_percent;
+    let window = window.filter(|window| window.usage_known)?;
+    let used = window.used_percent;
     used.is_finite()
         .then(|| format!("{:.0}%", (100.0 - used).clamp(0.0, 100.0).round()))
 }
@@ -565,6 +568,46 @@ mod tests {
         assert_eq!(model.visible_indices(1, 63_000), [0]);
         assert_eq!(model.visible_indices(1, 1_000), [0]);
         assert_eq!(model.visible_indices(2, 62_500), [0, 1]);
+    }
+
+    #[test]
+    fn constrained_columns_choose_active_platforms_and_preserve_display_order() {
+        let segments = [
+            None,
+            Some(70_000),
+            Some(80_000),
+            Some(85_000),
+            Some(80_000),
+            Some(101_000),
+        ]
+        .into_iter()
+        .map(|ended| Segment {
+            latest_main_ended_at_ms: ended,
+            ..speed_segment(false, false)
+        })
+        .collect();
+        let model = Model {
+            segments,
+            ..Default::default()
+        };
+        assert_eq!(model.visible_indices(2, 100_000), [2, 3]);
+        assert_eq!(model.visible_indices(3, 100_000), [2, 3, 4]);
+        assert_eq!(model.visible_indices(5, 100_000), [0, 1, 2, 3, 4]);
+        assert_eq!(model.visible_indices(6, 100_000), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(model.visible_indices(2, 161_000), [0, 1]);
+    }
+
+    #[test]
+    fn unknown_window_keeps_the_remaining_value_missing() {
+        let mut window = crate::quota::Window {
+            used_percent: 0.0,
+            usage_known: false,
+            window_minutes: None,
+            resets_at_ms: None,
+        };
+        assert_eq!(remaining(Some(&window)), None);
+        window.usage_known = true;
+        assert_eq!(remaining(Some(&window)).as_deref(), Some("100%"));
     }
 
     #[test]

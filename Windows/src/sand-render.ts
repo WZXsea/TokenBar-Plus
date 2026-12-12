@@ -1,3 +1,4 @@
+import { bulbHalfWidth } from "./sand-static";
 import type { SandFrame } from "./sand-motion";
 import type { CreditSource, Rgb } from "./workbuddy";
 
@@ -12,8 +13,7 @@ function shapePaths() {
   for (let side of [1, -1]) {
     for (let i = 17; i <= 111; i++) {
       const y = side === 1 ? i : 128 - i;
-      const t = Math.min(1, Math.max(0, Math.max(62 - y, y - 66) / 45));
-      const x = 52 + side * (1.55 + 32.45 * t * (2 - t));
+      const x = 52 + side * bulbHalfWidth(y);
       if (side === 1 && i === 17) bulb.moveTo(x, y);
       else bulb.lineTo(x, y);
     }

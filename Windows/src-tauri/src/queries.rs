@@ -157,6 +157,24 @@ pub fn schedule_update_checks(app: AppHandle) {
 }
 
 #[tauri::command]
+pub async fn open_update_asset(app: AppHandle, tag: String) -> Result<(), String> {
+    // The panel only selects an already verified release. It never supplies a URL or a filename.
+    let url = {
+        let s = state(&app);
+        let dashboard = s.dashboard.lock().await;
+        let selected = dashboard
+            .update
+            .as_ref()
+            .filter(|update| update.tag == tag)
+            .ok_or("请先检查当前可用的 Windows 版本。")?;
+        updates::asset_url(selected)?
+    };
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|_| "无法在浏览器中打开 Windows 安装包。".into())
+}
+
+#[tauri::command]
 pub async fn open_release(app: AppHandle, tag: String) -> Result<(), String> {
     if !state(&app)
         .dashboard

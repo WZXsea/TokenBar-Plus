@@ -110,6 +110,17 @@ pub fn release_url(tag: &str) -> Result<String, String> {
     Ok(url.into())
 }
 
+pub fn asset_url(update: &Update) -> Result<String, String> {
+    let tag = &update.tag;
+    let version = Version::parse(tag).ok_or("发行版本标签无效。")?;
+    installer_rank(&update.asset_name, tag, &version).ok_or("未找到匹配的 Windows 安装包。")?;
+    let mut url = Url::parse(REPOSITORY).map_err(|_| "下载地址无效。")?;
+    url.path_segments_mut()
+        .map_err(|_| "下载地址无效。")?
+        .extend(["releases", "download", tag, &update.asset_name]);
+    Ok(url.into())
+}
+
 fn select_update(entries: &[Release], installed: &str) -> Result<Option<Update>, String> {
     let installed = Version::parse(installed).ok_or("无法识别当前安装版本。")?;
     let mut newest: Option<(Version<'_>, Update)> = None;
@@ -350,6 +361,10 @@ mod tests {
         let result = select_update(&releases, "0.1.0").unwrap().unwrap();
         assert_eq!(result.tag, "v0.3.0-plus.10");
         assert_eq!(result.notes, "说明");
+        assert_eq!(asset_url(&result).unwrap(), format!("{REPOSITORY}/releases/download/v0.3.0-plus.10/TokenBar-Plus-v0.3.0-plus.10-windows-x64-nsis.exe"));
+        let mut wrong_arch = result.clone();
+        wrong_arch.asset_name = "TokenBar_0.3.0_arm64-setup.exe".into();
+        assert!(asset_url(&wrong_arch).is_err());
         assert_eq!(
             result.asset_name,
             "TokenBar-Plus-v0.3.0-plus.10-windows-x64-nsis.exe"

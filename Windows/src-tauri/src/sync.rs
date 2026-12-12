@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{borrow::Borrow, collections::BTreeMap, path::Path};
-use tokenbar_helper::ActivitySnapshot;
+use tokenbar_helper::{
+    ActivityCostSource, ActivitySnapshot, ActivityTotals, DailySummary, StatisticsTimeZone,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -106,7 +108,7 @@ fn latest_day(snapshot: &ActivitySnapshot) -> Option<&str> {
     snapshot.days.iter().map(|day| day.date.as_str()).max()
 }
 
-fn displayed(dashboard: &crate::Dashboard, platform: &str) -> Option<(i64, f64)> {
+fn displayed_snapshots(dashboard: &crate::Dashboard) -> Option<Vec<&ActivitySnapshot>> {
     let local = dashboard.snapshot.as_deref()?;
     let day = latest_day(local);
     let mut snapshots = vec![local];
@@ -122,36 +124,199 @@ fn displayed(dashboard: &crate::Dashboard, platform: &str) -> Option<(i64, f64)>
                 }),
         );
     }
-    snapshots
+    Some(snapshots)
+}
+
+fn source_today<'a>(
+    snapshot: &'a ActivitySnapshot,
+    platform: &str,
+) -> Option<(&'a ActivityTotals, &'a [DailySummary])> {
+    if !snapshot.sources.is_empty() {
+        return snapshot
+            .sources
+            .iter()
+            .find(|source| source.platform == platform)
+            .map(|source| (&source.today, source.days.as_slice()));
+    }
+    let is_non_codex = |name: &str| !name.is_empty() && name != "codex";
+    if platform != "codex"
+        || snapshot
+            .sessions
+            .iter()
+            .any(|session| is_non_codex(&session.platform))
+        || snapshot
+            .days
+            .iter()
+            .flat_map(|day| &day.models)
+            .any(|model| is_non_codex(&model.platform))
+    {
+        return None;
+    }
+    Some((&snapshot.today, &snapshot.days))
+}
+
+fn token_count(totals: &ActivityTotals) -> i64 {
+    let t = &totals.tokens;
+    [t.input, t.output, t.cache_read, t.cache_write, t.reasoning]
         .into_iter()
-        .filter_map(|snapshot| {
-            snapshot
-                .sources
-                .iter()
-                .find(|s| s.platform == platform)
-                .map(|s| &s.today)
-        })
-        .map(|totals| {
-            let t = &totals.tokens;
-            let count = [t.input, t.output, t.cache_read, t.cache_write, t.reasoning]
-                .into_iter()
-                .fold(0_i64, |sum, n| sum.saturating_add(n.max(0)));
-            (count, totals.cost_usd.max(0.0))
-        })
-        .reduce(|a, b| (a.0.saturating_add(b.0), (a.1 + b.1).min(f64::MAX)))
+        .fold(0_i64, |sum, count| sum.saturating_add(count.max(0)))
 }
 
 pub fn displayed_today(dashboard: &crate::Dashboard, platform: &str) -> Option<i64> {
-    displayed(dashboard, platform).map(|v| v.0)
+    displayed_snapshots(dashboard)?
+        .into_iter()
+        .filter_map(|snapshot| source_today(snapshot, platform))
+        .map(|(totals, _)| token_count(totals))
+        .reduce(i64::saturating_add)
 }
 
 pub fn displayed_cost(dashboard: &crate::Dashboard, platform: &str) -> Option<f64> {
-    displayed(dashboard, platform).map(|v| v.1)
+    cost_for(
+        &displayed_snapshots(dashboard)?,
+        platform,
+        dashboard.settings.statistics_time_zone,
+    )
+}
+
+fn cost_for(
+    snapshots: &[&ActivitySnapshot],
+    platform: &str,
+    zone: StatisticsTimeZone,
+) -> Option<f64> {
+    let local = snapshots.first()?;
+    let mut sources = snapshots
+        .iter()
+        .filter_map(|snapshot| source_today(snapshot, platform))
+        .peekable();
+    sources.peek()?;
+    let (count, cost) = sources
+        .clone()
+        .fold((0_i64, 0.0_f64), |(count, cost), (totals, _)| {
+            let value = totals.cost_usd;
+            let priced = if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            };
+            (
+                count.saturating_add(token_count(totals)),
+                (cost + priced).min(f64::MAX),
+            )
+        });
+    if cost > 0.0 || count == 0 {
+        return Some(cost);
+    }
+    // The panel only merges dates within the local snapshot and uses the selected source's last day.
+    let day = sources
+        .flat_map(|(_, days)| days)
+        .map(|day| day.date.as_str())
+        .filter(|date| snapshots.len() == 1 || local.days.iter().any(|day| day.date == *date))
+        .max()
+        .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())?;
+    let known = snapshots
+        .iter()
+        .flat_map(|snapshot| &snapshot.sessions)
+        .filter(|session| session.platform == platform)
+        .flat_map(|session| &session.requests)
+        .flat_map(|turn| {
+            if turn.contributions.is_empty() {
+                std::slice::from_ref(turn)
+            } else {
+                &turn.contributions
+            }
+        })
+        .any(|request| {
+            request.cost_source != ActivityCostSource::Unknown
+                && zone.date_at_ms(request.ended_at_ms) == Some(day)
+        });
+    known.then_some(0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_snapshot() -> ActivitySnapshot {
+        let mut snapshot = tokenbar_helper::build_snapshot(
+            vec![],
+            chrono::NaiveDate::from_ymd_opt(2026, 9, 5).unwrap(),
+            1200,
+            "UTC".into(),
+            1,
+        )
+        .unwrap();
+        snapshot.sources.clear();
+        snapshot
+    }
+
+    #[test]
+    fn legacy_root_totals_are_codex_only_and_reject_non_codex_evidence() {
+        let mut snapshot = legacy_snapshot();
+        snapshot.today.tokens.output = 100;
+        assert_eq!(
+            token_count(source_today(&snapshot, "codex").unwrap().0),
+            100
+        );
+        assert!(source_today(&snapshot, "claude").is_none());
+        snapshot.days[0]
+            .models
+            .push(tokenbar_helper::DailyModelSummary {
+                platform: "claude".into(),
+                model: "fixture".into(),
+                provider: "fixture".into(),
+                tokens: Default::default(),
+                cost_usd: 0.0,
+                request_count: 1,
+                session_count: 1,
+            });
+        assert!(source_today(&snapshot, "codex").is_none());
+    }
+
+    #[test]
+    fn taskbar_cost_distinguishes_unknown_prices_and_observed_zero_on_the_selected_day() {
+        let zone = StatisticsTimeZone::Utc;
+        let mut local = legacy_snapshot();
+        local.today.tokens.output = 100;
+        let mut remote = legacy_snapshot();
+        remote.today.tokens.output = 200;
+        let ended = chrono::DateTime::parse_from_rfc3339("2026-09-05T16:10:00Z")
+            .unwrap()
+            .timestamp_millis();
+        remote.sessions.push(serde_json::from_value(serde_json::json!({
+            "id":"s","platform":"codex","startedAtMs":ended,"endedAtMs":ended,"costUsd":0,
+            "tokens":{"input":0,"output":200,"cacheRead":0,"cacheWrite":0,"reasoning":0},"models":[],
+            "requests":[{
+                "id":"t","platform":"codex","sessionId":"s","physicalSessionId":"s","isSubagent":false,
+                "model":"fixture","provider":"fixture","startedAtMs":ended,"endedAtMs":ended,
+                "tokens":{"input":0,"output":200,"cacheRead":0,"cacheWrite":0,"reasoning":0},
+                "costUsd":0,"costSource":"unknown"
+            }]
+        })).unwrap());
+        assert_eq!(cost_for(&[&local, &remote], "codex", zone), None);
+        remote.sessions[0].requests[0].cost_source = ActivityCostSource::ProviderReported;
+        assert_eq!(cost_for(&[&local, &remote], "codex", zone), Some(0.0));
+        let mut component = remote.sessions[0].requests[0].clone();
+        component.cost_source = ActivityCostSource::Unknown;
+        remote.sessions[0].requests[0].contributions = vec![component];
+        assert_eq!(cost_for(&[&local, &remote], "codex", zone), None);
+        remote.sessions[0].requests[0].contributions.clear();
+        remote.sessions[0].requests[0].ended_at_ms += 86_400_000;
+        assert_eq!(cost_for(&[&local, &remote], "codex", zone), None);
+        remote.today.cost_usd = 3.5;
+        assert_eq!(cost_for(&[&local, &remote], "codex", zone), Some(3.5));
+
+        let local_zone = StatisticsTimeZone::Local;
+        let local_day = local_zone.date_at_ms(ended).unwrap().to_string();
+        local.days[0].date = local_day.clone();
+        remote.days[0].date = local_day.clone();
+        remote.today.cost_usd = 0.0;
+        remote.sessions[0].requests[0].ended_at_ms = ended;
+        assert_eq!(cost_for(&[&local, &remote], "codex", local_zone), Some(0.0));
+        if local_day != "2026-09-05" {
+            assert_eq!(cost_for(&[&local, &remote], "codex", zone), None);
+        }
+    }
+
     #[test]
     fn device_identity_and_recency_match_the_panel() {
         let make = |id: &str, at: i64| Remote {

@@ -41,8 +41,10 @@ export async function freePort() {
   return result;
 }
 
-export const localData = () => path.join(root, "local");
 export const userHome = () => path.join(root, "home");
+// The shell may resolve LocalAppData through %USERPROFILE% instead of
+// %LOCALAPPDATA%. Both must select the same, already existing test folder.
+export const localData = () => path.join(userHome(), "AppData", "Local");
 export const runtimeLog = () => path.join(localData(), "com.wuruoye.tokenbar.windows", "logs", "runtime.log");
 
 export function settingsDirectories() {
@@ -57,11 +59,11 @@ export function childEnvironment(port) {
     "number_of_processors", "computername", "username", "userdomain", "psmodulepath",
   ]);
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => safe.has(key.toLowerCase())));
-  const appdata = path.join(root, "roaming");
+  const appdata = path.join(userHome(), "AppData", "Roaming");
   const temp = path.join(root, "temp");
   const webview = path.join(root, "webview");
   const antigravityLogs = path.join(root, "empty-antigravity-logs");
-  for (const folder of [localData(), userHome(), appdata, temp, webview, antigravityLogs]) {
+  for (const folder of [localData(), userHome(), appdata, path.join(userHome(), "AppData", "LocalLow"), temp, webview, antigravityLogs]) {
     mkdirSync(folder, { recursive: true });
   }
   return {

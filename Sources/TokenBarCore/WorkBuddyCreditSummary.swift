@@ -62,10 +62,12 @@ struct WorkBuddyCreditRequest: Codable, Sendable {
         let asOfMs: Int64
         let events: [Event]
 
-        init(_ ledger: WorkBuddyCreditLedger, accountScope: String) {
+        init?(_ ledger: WorkBuddyCreditLedger, accountScope: String) {
+            let intervals = ledger.intervals
+            guard intervals.count == 1, let interval = intervals.first else { return nil }
             self.accountScope = accountScope
-            self.coveredFromMs = WorkBuddyCreditRequest.milliseconds(ledger.coveredFrom)
-            self.asOfMs = WorkBuddyCreditRequest.milliseconds(ledger.asOf)
+            self.coveredFromMs = WorkBuddyCreditRequest.milliseconds(interval.start)
+            self.asOfMs = WorkBuddyCreditRequest.milliseconds(interval.end)
             self.events = ledger.events.map(Event.init)
         }
 
@@ -84,22 +86,27 @@ struct WorkBuddyCreditRequest: Codable, Sendable {
         let events: [Event]
 
         init(_ snapshot: QuotaSnapshot, accountScope: String) {
-            self.accountScope = accountScope
-            let ledger = snapshot.accountCredits?.ledger
-            let intervals = ledger?.intervals ?? []
-            self.intervals = intervals.map(Interval.init)
-            self.events = (ledger?.events ?? []).filter { event in
-                intervals.contains { $0.contains(event.at) }
-            }.map(Event.init)
+            let reading: Reading?
             if let baseline = snapshot.workBuddyCreditBaseline, let latest = Sample(snapshot) {
-                self.reading = Reading(
+                reading = Reading(
                     latest: latest,
                     baseline: Sample(balance: baseline.balance, sampledAtMs: WorkBuddyCreditRequest.milliseconds(baseline.sampledAt)),
                     statisticsTimeZone: baseline.statisticsTimeZone,
                     timeZone: WorkBuddyCreditRequest.zoneName(baseline.statisticsTimeZone, baseline.timeZone))
             } else {
-                self.reading = nil
+                reading = nil
             }
+            self.init(accountScope: accountScope, reading: reading, ledger: snapshot.accountCredits?.ledger)
+        }
+
+        init(accountScope: String, reading: Reading?, ledger: WorkBuddyCreditLedger?) {
+            self.accountScope = accountScope
+            self.reading = reading
+            let intervals = ledger?.intervals ?? []
+            self.intervals = intervals.map(Interval.init)
+            self.events = (ledger?.events ?? []).filter { event in
+                intervals.contains { $0.contains(event.at) }
+            }.map(Event.init)
         }
     }
 
@@ -180,13 +187,28 @@ struct WorkBuddyCreditProjection: Sendable {
         sample: QuotaSnapshot?,
         observation: WorkBuddyCreditLedger?) async throws -> Self?
     {
+        guard current.accountCredits?.accountScope == scope else { return nil }
+        let accountScope = scope.uuidString
+        let prior = previousState.flatMap { $0.accountScope == accountScope ? $0 : nil }
+            ?? previous.flatMap { snapshot in
+                snapshot.accountCredits?.accountScope == scope
+                    ? WorkBuddyCreditRequest.State(snapshot, accountScope: accountScope) : nil
+            }
+        let wireObservation = observation.flatMap { WorkBuddyCreditRequest.Observation($0, accountScope: accountScope) }
+        // The wire observation covers one interval. For a paginated ledger, pass
+        // the accepted Swift merge as state, with the prior balance for Rust to advance.
+        let requestState = if observation != nil, wireObservation == nil {
+            WorkBuddyCreditRequest.State(accountScope: accountScope, reading: prior?.reading, ledger: current.accountCredits?.ledger)
+        } else {
+            prior
+        }
         let request = WorkBuddyCreditRequest(
-            accountScope: scope.uuidString,
+            accountScope: accountScope,
             statisticsTimeZone: statisticsTimeZone,
             nowMs: WorkBuddyCreditRequest.milliseconds(now),
-            previous: previousState ?? previous.map { WorkBuddyCreditRequest.State($0, accountScope: scope.uuidString) },
-            sample: sample.flatMap(WorkBuddyCreditRequest.Sample.init),
-            observation: observation.map { WorkBuddyCreditRequest.Observation($0, accountScope: scope.uuidString) })
+            previous: requestState,
+            sample: sample.flatMap { $0.accountCredits?.accountScope == scope ? WorkBuddyCreditRequest.Sample($0) : nil },
+            observation: wireObservation)
         let zoneName = WorkBuddyCreditRequest.zoneName(statisticsTimeZone, timeZone)
         let summary = try await service.summarizeWorkBuddyCredits(request, timeZone: zoneName)
         let dayStart = WorkBuddyCreditRequest.dayStart(in: timeZone, at: now)

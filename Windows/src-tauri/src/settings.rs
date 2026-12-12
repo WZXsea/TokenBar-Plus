@@ -265,20 +265,31 @@ pub fn load(dir: &Path) -> Result<Settings, String> {
 /// Import sync configuration created inside the Codex packaged-app cache when
 /// the unpackaged Windows client is launched from Explorer. Windows can give a
 /// packaged parent and an unpackaged child different LocalAppData views even
-/// though both paths print the same. Only migrate when the target has no sync
-/// credential, so an explicit target configuration always wins.
+/// though both paths print the same. The unpackaged client's own settings and
+/// sync files take precedence once it has been configured.
 pub fn migrate_from_packaged_peer(dir: &Path) {
-    let target = match load(dir) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-    if target.sync_enabled && crate::sync::has_token(dir) {
-        return;
-    }
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
         return;
     };
-    let packages = local.join("Packages");
+    migrate_from_packages(dir, &local.join("Packages"));
+}
+
+fn migrate_from_packages(dir: &Path, packages: &Path) {
+    if [
+        "settings.json",
+        "settings.pre-parity.json",
+        "sync-token.protected",
+        "device.json",
+        "sync-state.protected",
+    ]
+    .into_iter()
+    .any(|name| !matches!(fs::symlink_metadata(dir.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+    {
+        return;
+    }
+    let Ok(target) = load(dir) else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(packages) else {
         return;
     };
@@ -304,28 +315,27 @@ pub fn migrate_from_packaged_peer(dir: &Path) {
         merged.sync_endpoint = source.sync_endpoint;
         merged.sync_device_name = source.sync_device_name;
         merged.sync_all_devices = source.sync_all_devices;
-        let mut copied = true;
-        for file in [
-            "sync-token.protected",
-            "device.json",
-            "sync-state.protected",
-        ] {
-            if let Err(error) = copy_file(&source_dir.join(file), &dir.join(file)) {
-                crate::diagnostics::record(
-                    "sync-migration-failed",
-                    serde_json::json!({"step":file,"error":error.to_string()}),
-                );
-                copied = false;
-                break;
+        let mut copied = Vec::new();
+        let migration = (|| {
+            for file in [
+                "sync-token.protected",
+                "device.json",
+                "sync-state.protected",
+            ] {
+                let destination = dir.join(file);
+                copy_file(&source_dir.join(file), &destination)
+                    .map_err(|error| (file, error.to_string()))?;
+                copied.push(destination);
             }
-        }
-        if !copied {
-            continue;
-        }
-        if let Err(error) = save(dir, &merged) {
+            save(dir, &merged).map_err(|error| ("settings", error))
+        })();
+        if let Err((step, error)) = migration {
+            for destination in copied {
+                let _ = fs::remove_file(destination);
+            }
             crate::diagnostics::record(
                 "sync-migration-failed",
-                serde_json::json!({"step":"settings","error":error}),
+                serde_json::json!({"step":step,"error":error}),
             );
             continue;
         }
@@ -394,6 +404,72 @@ pub fn save(dir: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_sync_migration_only_seeds_an_unconfigured_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("Packages");
+        let source =
+            packages.join("OpenAI.Codex_fixture/LocalCache/Local/com.wuruoye.tokenbar.windows");
+        let source_settings = Settings {
+            sync_enabled: true,
+            sync_device_name: "Packaged fixture".into(),
+            ..Default::default()
+        };
+        save(&source, &source_settings).unwrap();
+        for name in [
+            "sync-token.protected",
+            "device.json",
+            "sync-state.protected",
+        ] {
+            fs::write(source.join(name), b"packaged fixture").unwrap();
+        }
+
+        let target = temp.path().join("unpackaged");
+        fs::create_dir(&target).unwrap();
+        migrate_from_packages(&target, &packages);
+        assert!(load(&target).unwrap().sync_enabled);
+        assert_eq!(
+            fs::read(target.join("device.json")).unwrap(),
+            b"packaged fixture"
+        );
+
+        let disabled = Settings {
+            sync_enabled: false,
+            sync_device_name: "Local fixture".into(),
+            ..Default::default()
+        };
+        save(&target, &disabled).unwrap();
+        for name in [
+            "sync-token.protected",
+            "device.json",
+            "sync-state.protected",
+        ] {
+            fs::remove_file(target.join(name)).unwrap();
+        }
+        migrate_from_packages(&target, &packages);
+        assert!(!load(&target).unwrap().sync_enabled);
+        assert_eq!(load(&target).unwrap().sync_device_name, "Local fixture");
+        assert!(!target.join("sync-token.protected").exists());
+        assert!(!target.join("device.json").exists());
+
+        let existing_identity = temp.path().join("identity-only");
+        fs::create_dir(&existing_identity).unwrap();
+        fs::write(existing_identity.join("device.json"), b"existing identity").unwrap();
+        migrate_from_packages(&existing_identity, &packages);
+        assert!(!existing_identity.join("settings.json").exists());
+        assert_eq!(
+            fs::read(existing_identity.join("device.json")).unwrap(),
+            b"existing identity"
+        );
+
+        let failed = temp.path().join("failed-copy");
+        fs::create_dir(&failed).unwrap();
+        fs::remove_file(source.join("sync-state.protected")).unwrap();
+        migrate_from_packages(&failed, &packages);
+        assert!(!failed.join("sync-token.protected").exists());
+        assert!(!failed.join("device.json").exists());
+    }
     #[test]
     fn pricing_file_is_checked_and_removed_when_the_last_rule_is_deleted() {
         let dir = tempfile::tempdir().unwrap();

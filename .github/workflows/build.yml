@@ -87,6 +87,9 @@ jobs:
         env:
           CODESIGN_IDENTITY: '-'
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/codex/* ]]; then
+            export TOKENBAR_RELEASE_TAG="v$(node -p "require('./Windows/package.json').version")"
+          fi
           ./Scripts/package_app.sh
           for observer in workbuddy-balance workbuddy-ledger; do
             bundled=$(find TokenBar.app/Contents/Resources/TokenBar_TokenBarCore.bundle -type f -name "$observer.js")

@@ -80,6 +80,7 @@ pub struct Client {
     saved: Option<Saved>,
     authorizing: bool,
     reading: bool,
+    dirty: bool,
     last_attempt: Option<Instant>,
 }
 
@@ -107,6 +108,16 @@ impl Client {
         self.scope.is_some() && !self.authorizing
     }
 
+    fn persist(&mut self, dir: &Path) -> Result<(), String> {
+        if self.dirty {
+            if let Some(saved) = self.saved.as_ref() {
+                saved.save(dir)?;
+            }
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
     fn project(
         &mut self,
         scope: Uuid,
@@ -117,6 +128,7 @@ impl Client {
         if self.scope != Some(scope) {
             return Err("连接已变更。");
         }
+        let observed = balance.is_some() || ledger.is_some();
         let (saved, view) = Saved::project(
             self.saved.as_ref(),
             scope,
@@ -127,6 +139,7 @@ impl Client {
         )
         .map_err(|_| INVALID)?;
         self.saved = Some(saved);
+        self.dirty |= observed;
         Ok(Arc::new(view))
     }
 }
@@ -293,6 +306,11 @@ pub async fn connect_workbuddy(app: AppHandle) -> Result<(), String> {
                     return;
                 }
                 client.authorizing = false;
+                client.saved = Some(Saved::pending(scope));
+                client.dirty = true;
+                // Do not wait for pagination to remember which profile to reopen.
+                // A failed write is retried and reported when this read completes.
+                let _ = client.persist(&s.dir);
             }
             close_windows(&app, scope, false);
             if !s.dashboard.lock().await.settings.show_workbuddy {
@@ -402,6 +420,12 @@ async fn record(
             return Err(UNAVAILABLE);
         }
         let zone = dashboard.settings.statistics_time_zone;
+        let first_balance = balance.is_some()
+            && client
+                .saved
+                .as_ref()
+                .and_then(|v| v.state.reading.as_ref())
+                .is_none();
         let mut view = client.project(scope, zone, balance, None)?;
         for page in observations {
             view = client.project(scope, zone, None, Some(page))?;
@@ -409,6 +433,10 @@ async fn record(
         dashboard.credits = Some(view);
         dashboard.workbuddy_connected = true;
         dashboard.workbuddy_status = "正在读取近 7 天账单…".into();
+        drop(dashboard);
+        if first_balance {
+            let _ = client.persist(&s.dir);
+        }
     }
     publish(app, s).await;
     Ok(())
@@ -513,6 +541,10 @@ async fn observe(app: &AppHandle, scope: Uuid) -> Result<(), &'static str> {
 
 async fn refresh(app: &AppHandle, force: bool) {
     let s = state(app);
+    let viewing = crate::get_active_platform(app.clone()) == "workbuddy"
+        && app
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
     let scope = {
         let mut client = s.portal.lock().await;
         let Some(scope) = client.scope else { return };
@@ -523,10 +555,12 @@ async fn refresh(app: &AppHandle, force: bool) {
         if !dashboard.settings.show_workbuddy {
             return;
         }
+        let minimum = if viewing { 60 } else { 300 };
+        let interval = Duration::from_secs(dashboard.settings.refresh_seconds.clamp(minimum, 3600));
         if !force
             && client
                 .last_attempt
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
+                .is_some_and(|last| last.elapsed() < interval)
         {
             return;
         }
@@ -548,10 +582,8 @@ async fn refresh(app: &AppHandle, force: bool) {
         }
         client.reading = false;
         let mut status = result.err().unwrap_or_default().to_string();
-        if let Some(saved) = &client.saved {
-            if let Err(error) = saved.save(&s.dir) {
-                status = error;
-            }
+        if let Err(error) = client.persist(&s.dir) {
+            status = error;
         }
         let mut dashboard = s.dashboard.lock().await;
         dashboard.workbuddy_connected = true;
@@ -571,6 +603,7 @@ pub fn schedule(app: AppHandle) {
         let s = state(&app);
         while !s.exiting.load(Ordering::Acquire) {
             // Update the calendar projection while offline and after a zone change.
+            let mut projected = false;
             {
                 let mut client = s.portal.lock().await;
                 if let Some(scope) = client.scope {
@@ -582,9 +615,15 @@ pub fn schedule(app: AppHandle) {
                             || v.days.last().map(|d| &d.date) != date.as_ref()
                     });
                     if needs_projection {
-                        dashboard.credits = client.project(scope, zone, None, None).ok();
+                        if let Ok(value) = client.project(scope, zone, None, None) {
+                            dashboard.credits = Some(value);
+                            projected = true;
+                        }
                     }
                 }
+            }
+            if projected {
+                publish(&app, &s).await;
             }
             refresh(&app, false).await;
             tokio::select! {
@@ -598,6 +637,25 @@ pub fn schedule(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_initial_read_restores_the_profile_without_inventing_a_balance() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Uuid::new_v4();
+        let folder = profile(dir.path(), scope);
+        fs::create_dir_all(&folder).unwrap();
+        Saved::pending(scope).save(dir.path()).unwrap();
+        let (client, view) = Client::restore(dir.path(), StatisticsTimeZone::Utc);
+        assert!(view.is_none());
+        assert!(client.connected());
+        assert_eq!(client.scope, Some(scope));
+        fs::remove_dir(folder).unwrap();
+        assert!(!Client::restore(dir.path(), StatisticsTimeZone::Utc)
+            .0
+            .connected());
+    }
+
     #[test]
     fn strict_main_frame_allowlists() {
         let url = |v: &str| Url::parse(v).unwrap();
