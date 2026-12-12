@@ -28,7 +28,7 @@ public final class PersistentActivityHelperRunner: ActivityHelperRunning, @unche
     public func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: TimeInterval) async throws -> Data {
         let id = UUID()
         let request = ActivityHelperRequest { [weak self] in
-            self?.lock.withLock { self?.requests.removeValue(forKey: id) }
+            self?.lock.withLock { _ = self?.requests.removeValue(forKey: id) }
         }
         self.lock.withLock { self.requests[id] = request }
         request.startTimeout(timeout)

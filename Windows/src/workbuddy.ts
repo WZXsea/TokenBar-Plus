@@ -74,6 +74,7 @@ export function creditSources(credits: WorkBuddyCredits): CreditSource[] {
 
 export function creditAmount(value: number | null | undefined): string {
   if (!validAmount(value)) return "—";
+  if (value === 0) return "0";
   if (value > 0 && value < .01) return "<0.01";
   return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
 }

@@ -27,6 +27,7 @@ describe("WorkBuddy balances and eligible transfers", () => {
     expect(rows[2].color).toEqual([153, 153, 153]);
     expect(creditSources({ ...before, groups: [{ name: "plan_base", remaining: 999, expiresAtMs: null, dateLabel: null }] })).toEqual([]);
     expect(creditAmount(0)).toBe("0");
+    expect(creditAmount(-0)).toBe("0");
     expect(creditAmount(null)).toBe("—");
   });
   it("reserves the full grain capacity using the reported remaining and charged ratio", () => {

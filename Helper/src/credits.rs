@@ -184,8 +184,7 @@ impl State {
             let amount = interval.map(|_| {
                 self.events.iter()
                     .filter(|e| (start..=through).contains(&e.at_ms))
-                    .map(|e| e.charged)
-                    .sum::<f64>()
+                    .fold(0.0_f64, |total, event| total + event.charged)
             });
             if amount.is_some_and(|v| !v.is_finite()) { return Err("credit total overflow"); }
             days.push(Day { date: date.to_string(), start_ms: start, coverage, amount });
@@ -311,6 +310,16 @@ mod tests {
         let local = summarize(req).unwrap();
         assert!(local.is_current_day);
         assert_eq!(local.state.reading.unwrap().baseline.balance, 1.0);
+    }
+
+    #[test]
+    fn empty_covered_day_has_positive_zero_but_missing_day_has_no_amount() {
+        let mut req = request();
+        req.observation = Some(ledger(0, 100, &[]));
+        let days = summarize(req).unwrap().days;
+        assert_eq!(days[6].coverage, Coverage::Complete);
+        assert_eq!(days[6].amount.unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(days[5].amount, None);
     }
 
     #[test]

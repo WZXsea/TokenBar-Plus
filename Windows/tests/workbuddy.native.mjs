@@ -60,6 +60,7 @@ export async function verifyWorkBuddy(connection, report) {
   assert.equal(first.days.length, 7);
   assert.equal(first.days.at(-1).amount, 150);
   assert.equal(first.days.at(-1).coverage, "complete");
+  assert(first.days.slice(0, 6).every(day => Object.is(day.amount, 0)), "Covered empty days must show unsigned zero");
   assert.equal(first.groups.reduce((sum, group) => sum + group.remaining, 0), 850);
   await connection.evaluate("document.querySelector('[data-panel=credits]').open = true");
   await connection.evaluate("document.querySelector('.wb-hourglass').scrollIntoView({ block:'center' })");
@@ -106,9 +107,14 @@ export async function verifyWorkBuddy(connection, report) {
   await click(".wb-hourglass");
   await delay(250);
   assert.equal((await stats()).tap, stopped.tap, "Reduced motion started the physics engine");
-  await mode();
-  await until(async () => (await stats()).still > stopped.still + 1, "Motion preference did not reset the visible panel");
+  // The runner itself can prefer reduced animation. Select both modes explicitly.
+  await mode("no-preference");
+  await until(() => connection.evaluate("!matchMedia('(prefers-reduced-motion: reduce)').matches"),
+    "WebView2 did not restore standard animation");
+  await click(".wb-hourglass");
+  await until(async () => (await stats()).tap > stopped.tap, "A tap after restoring motion did not start the engine");
   await measurePanel(connection, 20, "workbuddy", report);
+  await mode();
   await connection.invoke("disconnect_workbuddy");
   assert.equal(await credits(), null);
   await selectPlatform(connection, "codex");

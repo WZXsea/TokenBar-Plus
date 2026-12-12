@@ -92,6 +92,16 @@ function checkSavedLayout(connection) {
 }
 
 export async function verifyDashboard(connection, legacyBytes, report) {
+  async function capture(name) {
+    try {
+      const image = await connection.rpc("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+      assert(image.data);
+      writeFileSync(path.join(evidence, name + ".png"), Buffer.from(image.data, "base64"));
+      report.push({ check: name, outcome: "passed" });
+    } catch (error) {
+      report.push({ check: name, outcome: "unavailable", reason: error.message });
+    }
+  }
   const initial = await checkDashboardData(connection, 160);
   await until(async () => {
     const quota = (await connection.invoke("get_dashboard")).quotas?.codex;
@@ -108,8 +118,13 @@ export async function verifyDashboard(connection, legacyBytes, report) {
   assert.equal(initial.settings.codexHome, dataRoot("codex"));
   const data = await connection.invoke("test_lifecycle_status");
   assert.equal(data.panelExists, true);
-  await until(() => connection.evaluate("!!document.querySelector('[data-panel=speed]')"),
+  const expectedRate = initial.speeds.codex.main.latest.tokensPerSecond;
+  await until(async () => {
+    const rate = await connection.evaluate("document.querySelector('[data-panel=speed] .speed-number')?.textContent");
+    return Math.abs(Number(rate) - expectedRate) < .01;
+  },
     "The default speed panel did not render the synthetic observation");
+  await capture("synthetic-default");
 
   // Exercise the real WebView2 binary IPC channel, including two taps and world release.
   const sand = await connection.evaluate(`(async () => {
@@ -207,15 +222,7 @@ export async function verifyDashboard(connection, legacyBytes, report) {
   report.push({ check: "dashboard", outcome: "passed", platforms, refreshedTokens: 380 });
   console.log("PASS [dashboard] Six platform tabs, settings form, layout, Chinese paths, and live synthetic refresh.");
 
-  try {
-    const image = await connection.rpc("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
-    assert(image.data);
-    writeFileSync(path.join(evidence, "synthetic-dashboard.png"), Buffer.from(image.data, "base64"));
-    report.push({ check: "synthetic screenshot", outcome: "passed" });
-  } catch (error) {
-    report.push({ check: "synthetic screenshot", outcome: "unavailable", reason: error.message });
-    console.log("UNAVAILABLE [synthetic screenshot] " + error.message);
-  }
+  await capture("synthetic-dashboard");
 }
 
 export async function verifyRelaunch(connection) {

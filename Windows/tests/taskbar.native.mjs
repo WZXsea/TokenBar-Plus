@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { until } from "./native-harness.mjs";
 
 const desktopScript = fileURLToPath(new URL("./desktop.native.ps1", import.meta.url));
-const inspect = (args = []) => execFileSync("powershell.exe", [
-  "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", desktopScript, ...args,
-], { encoding: "utf8", windowsHide: true, timeout: 12_000, maxBuffer: 2 * 1024 * 1024 });
+const inspect = (args = []) => execFileSync("pwsh.exe", [
+  "-NoLogo", "-NoProfile", "-NonInteractive", "-File", desktopScript, ...args,
+], { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 });
 const desktop = () => JSON.parse(inspect());
 const area = rect => (rect.right - rect.left) * (rect.bottom - rect.top);
 const intersects = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;

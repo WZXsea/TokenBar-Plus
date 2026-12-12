@@ -295,11 +295,16 @@ private actor CreditProjectionProbe: ActivityProviding, WorkBuddyCreditSummarizi
         snapshot.workBuddyCreditBaseline = WorkBuddyCreditBaseline(
             balance: sample.balance, sampledAt: sample.sampledAt, statisticsTimeZone: .utc, timeZone: utc)
         let day = WorkBuddyCreditRequest.dayStart(in: utc, at: WorkBuddyCreditRequest.date(request.nowMs))
-        return WorkBuddyCreditSummary(
-            state: WorkBuddyCreditRequest.State(snapshot, accountScope: request.accountScope), isCurrentDay: true,
-            days: (0..<7).reversed().map { offset in
-                .init(date: "", startMs: WorkBuddyCreditRequest.milliseconds(day) - Int64(offset) * 86_400_000,
-                      amount: offset == 0 ? amount : nil, coverage: offset == 0 ? .complete : .unknown)
-            })
+        let startMs = WorkBuddyCreditRequest.milliseconds(day)
+        var days: [WorkBuddyCreditSummary.Day] = []
+        for offset in (0..<7).reversed() {
+            let instant = startMs - Int64(offset) * 86_400_000
+            let isToday = offset == 0
+            days.append(WorkBuddyCreditSummary.Day(
+                date: "", startMs: instant, amount: isToday ? amount : nil,
+                coverage: isToday ? .complete : .unknown))
+        }
+        let state = WorkBuddyCreditRequest.State(snapshot, accountScope: request.accountScope)
+        return WorkBuddyCreditSummary(state: state, isCurrentDay: true, days: days)
     }
 }
