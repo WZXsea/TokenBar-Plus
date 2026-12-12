@@ -49,6 +49,8 @@ try {
         Copy-Item -LiteralPath $source -Destination $testBinary
         Remove-Item -LiteralPath $source
         Copy-Item -LiteralPath $helper -Destination (Join-Path $runDirectory 'tokenbar-helper.exe')
+        & rustc --edition=2021 tests/codex-quota-fixture.rs -o (Join-Path $runDirectory 'test-quota.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'Synthetic quota provider could not be built.' }
 
         $env:TOKENBAR_NATIVE_EXE = $testBinary
         $env:TOKENBAR_NATIVE_IDENTIFIER = $identifier

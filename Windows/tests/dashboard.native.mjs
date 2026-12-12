@@ -93,6 +93,11 @@ function checkSavedLayout(connection) {
 
 export async function verifyDashboard(connection, legacyBytes, report) {
   const initial = await checkDashboardData(connection, 160);
+  await until(async () => {
+    const quota = (await connection.invoke("get_dashboard")).quotas?.codex;
+    return quota?.weekly?.usedPercent === 48 && quota.session?.usedPercent === 22 && quota.planType === "pro";
+  }, "The isolated quota response did not reach the two configured windows");
+  report.push({ check: "offline Codex quota windows", outcome: "passed", weeklyRemaining: 52, sessionRemaining: 78 });
   assert.equal(initial.settings.recentLimit, 17);
   assert.equal(initial.settings.refreshSeconds, 300);
   assert.equal(initial.settings.taskbarTop, "todayTokens");

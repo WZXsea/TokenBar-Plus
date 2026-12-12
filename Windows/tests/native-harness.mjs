@@ -50,18 +50,16 @@ export function childEnvironment() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => safe.has(key.toLowerCase())));
   const appdata = path.join(userHome(), "AppData", "Roaming");
   const temp = path.join(root, "temp");
-  const webview = path.join(root, "webview");
   const antigravityLogs = path.join(root, "empty-antigravity-logs");
-  for (const folder of [localData(), userHome(), appdata, path.join(userHome(), "AppData", "LocalLow"), temp, webview, antigravityLogs]) {
+  for (const folder of [localData(), userHome(), appdata, path.join(userHome(), "AppData", "LocalLow"), temp, antigravityLogs]) {
     mkdirSync(folder, { recursive: true });
   }
   return {
     ...env, LOCALAPPDATA: localData(), APPDATA: appdata, HOME: userHome(), USERPROFILE: userHome(),
     TEMP: temp, TMP: temp, ANTIGRAVITY_LOG_DIR: antigravityLogs,
-    CODEX_CLI_PATH: path.join(root, "tokenbar-helper.exe"),
+    CODEX_CLI_PATH: path.join(root, "test-quota.exe"),
     HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9",
     ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "localhost,127.0.0.1",
-    WEBVIEW2_USER_DATA_FOLDER: webview,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--disable-background-networking",
     TOKENBAR_VERIFICATION_ID: identifier,
   };
@@ -140,11 +138,16 @@ export async function connect(owned, previousId) {
   const { rpc } = owned;
   async function evaluate(expression, awaitPromise = true) {
     const response = await rpc("Runtime.evaluate", { expression, awaitPromise, returnByValue: true });
-    if (response.exceptionDetails) throw new Error(response.result?.description || response.exceptionDetails.text);
+    if (response.exceptionDetails) {
+      const exception = response.exceptionDetails.exception;
+      throw new Error(exception?.description ?? exception?.value ?? response.result?.description
+        ?? response.result?.value ?? response.exceptionDetails.text);
+    }
     if (!response.result) throw new Error("Runtime did not provide a result");
     return response.result.value;
   }
-  const invoke = (name, args = {}) => evaluate("window.__TAURI_INTERNALS__.invoke(" + JSON.stringify(name) + "," + JSON.stringify(args) + ")");
+  const invoke = (name, args = {}) => evaluate("window.__TAURI_INTERNALS__.invoke(" + JSON.stringify(name) + "," + JSON.stringify(args)
+    + ").catch(reason => {throw new Error(" + JSON.stringify(name + ": ") + " + String(reason))})");
   let diagnostic = "empty";
   const id = await until(async () => {
     if (owned.result) throw new Error("The isolated TokenBar process exited: " + JSON.stringify(owned.result) + "\n" + owned.stderr);

@@ -5,16 +5,25 @@ import path from "node:path";
 import { fixtureRoots, seedDashboard, verifyDashboard, verifyRelaunch } from "./dashboard.native.mjs";
 import {
   childEnvironment, connect, evidence, launch, readRuntimeLog, requireIsolatedRunner,
-  root, runtimeLog, stopOwnedProcess, until, waitForExit,
+  runtimeLog, stopOwnedProcess, until, waitForExit,
 } from "./native-harness.mjs";
 import { verifyTaskbar } from "./taskbar.native.mjs";
-import { verifyWorkBuddy } from "./workbuddy.native.mjs";
+import { measurePanel, verifyWorkBuddy } from "./workbuddy.native.mjs";
 
 requireIsolatedRunner();
 const report = [];
 const owned = [];
 let connection;
 let phase = "launch";
+async function independent(check, run) {
+  try {
+    await run();
+  } catch (error) {
+    const reason = error.stack ?? String(error);
+    report.push({ check, outcome: "failed", reason });
+    console.error(reason);
+  }
+}
 const configureRoots = env => {
   const roots = fixtureRoots();
   return {
@@ -75,8 +84,18 @@ try {
 
   phase = "dashboard";
   await verifyDashboard(connection, legacy, report);
-  phase = "WorkBuddy synthetic portal and native hourglass";
-  await verifyWorkBuddy(connection, report);
+  await independent("Codex warm opens", () => measurePanel(connection, 10, "codex", report));
+  await independent("WebView2 profile isolation", async () => {
+    await connection.invoke("test_portal_directory");
+    report.push({ check: "WebView2 profile isolation", outcome: "passed" });
+  });
+  await independent("WorkBuddy synthetic portal and native hourglass", async () => {
+    try {
+      await verifyWorkBuddy(connection, report);
+    } finally {
+      await connection.invoke("disconnect_workbuddy");
+    }
+  });
 
   phase = "close and recreate";
   await connection.invoke("test_lifecycle_action", { action: "close-panel" });
@@ -101,12 +120,12 @@ try {
   }
 
   phase = "taskbar";
-  await verifyTaskbar(connection, resident.child.pid, report);
+  await independent("taskbar", () => verifyTaskbar(connection, resident.child.pid, report));
 
   phase = "quit and restart";
   await quit(connection, resident);
   checkNativeLogs(resident.child.pid, cycles);
-  const relaunchEnv = { ...configureRoots(childEnvironment()), WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview-relaunch") };
+  const relaunchEnv = configureRoots(childEnvironment());
   const fresh = start(relaunchEnv, ["--background"]);
   connection = await connect(fresh);
   await activate(connection, relaunchEnv);
@@ -115,8 +134,10 @@ try {
   report.push({ check: "lifecycle and persisted layout", outcome: "passed", recreationCycles: cycles });
   console.log("PASS [lifecycle] Native close, three destroyed WebViews rebuilt, second-launch activation, quit, and full relaunch.");
   const skipped = report.some(check => check.outcome === "skipped");
+  const failed = report.some(check => check.outcome === "failed");
+  if (failed) process.exitCode = 1;
   writeFileSync(path.join(evidence, "native-report.json"),
-    JSON.stringify({ outcome: skipped ? "passed-with-skips" : "passed", checks: report }, null, 2) + "\n");
+    JSON.stringify({ outcome: failed ? "failed" : skipped ? "passed-with-skips" : "passed", checks: report }, null, 2) + "\n");
 } catch (error) {
   report.push({ check: phase, outcome: "failed", reason: error.message });
   writeFileSync(path.join(evidence, "native-report.json"), JSON.stringify({ outcome: "failed", checks: report }, null, 2) + "\n");

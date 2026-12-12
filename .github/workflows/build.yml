@@ -46,7 +46,9 @@ jobs:
 
   macos:
     name: macOS arm64
-    runs-on: macos-26
+    # Use a second Apple Silicon pool for development builds during macOS 26
+    # queue shortages. Reruns and main keep the latest stable toolchain.
+    runs-on: ${{ startsWith(github.ref, 'refs/heads/codex/') && github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
     timeout-minutes: 40
     steps:
       - name: Check out sources
@@ -61,6 +63,10 @@ jobs:
 
       - name: Show build toolchain
         run: |
+          if [[ "$(sw_vers -productVersion)" == 15.* ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
           swift --version
           cargo --version
@@ -195,6 +201,7 @@ jobs:
           $built = Get-FileHash -LiteralPath 'Helper/target/release/tokenbar-helper.exe'
           $installed = Get-FileHash -LiteralPath (Join-Path $destination 'tokenbar-helper.exe')
           if ($built.Hash -ne $installed.Hash) { throw 'Installed helper differs from the build.' }
+          ./Windows/scripts/Test-InstalledTokenBar.ps1 -InstallDirectory $destination
 
           $artifactDirectory = Join-Path $env:RUNNER_TEMP 'tokenbar-windows-artifact'
           New-Item -ItemType Directory -Path $artifactDirectory | Out-Null
@@ -228,5 +235,6 @@ jobs:
           path: |
             ${{ runner.temp }}/tokenbar-native-evidence/native-report.json
             ${{ runner.temp }}/tokenbar-native-evidence/*.png
+            ${{ runner.temp }}/tokenbar-native-evidence/runtime.log
           if-no-files-found: error
           retention-days: 7

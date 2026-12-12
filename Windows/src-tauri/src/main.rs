@@ -616,6 +616,7 @@ fn main() {
     #[cfg(all(windows, feature = "ui-test"))]
     let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
         Box::new(command_handler![
+            workbuddy::portal::test_portal_directory,
             workbuddy::portal::test_portal_sample,
             test_taskbar_click,
             test_lifecycle_action,
@@ -872,6 +873,10 @@ fn main() {
 #[tauri::command]
 async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
     match action.as_str() {
+        "open-panel" => {
+            show(&app);
+            Ok(())
+        }
         "open-settings" => {
             show_settings(&app);
             Ok(())

@@ -101,18 +101,22 @@ fn effective_profile(window: &WebviewWindow) -> Option<PathBuf> {
     receive.recv_timeout(Duration::from_secs(4)).ok().flatten()
 }
 
-fn navigate_in_profile(window: &WebviewWindow, expected: &Path) -> Result<(), &'static str> {
+fn uses_profile(window: &WebviewWindow, expected: &Path) -> bool {
     #[cfg(windows)]
     let verified = effective_profile(window)
         .and_then(|folder| folder.canonicalize().ok())
         .zip(expected.canonicalize().ok())
-        .is_some_and(|(actual, expected)| actual == expected);
+        .is_some_and(|(actual, expected)| actual.starts_with(expected));
     #[cfg(not(windows))]
     let verified = {
         let _ = expected;
         false
     };
-    if !verified {
+    verified
+}
+
+fn navigate_in_profile(window: &WebviewWindow, expected: &Path) -> Result<(), &'static str> {
+    if !uses_profile(window, expected) {
         let _ = window.destroy();
         return Err(PROFILE_ERROR);
     }
@@ -487,6 +491,54 @@ impl Page {
     }
 }
 
+// Open a real, offline secondary WebView2 controller to test profile selection.
+// This probe never navigates to a remote origin.
+#[cfg(all(windows, feature = "ui-test"))]
+#[tauri::command]
+pub async fn test_portal_directory(app: AppHandle) -> Result<(), String> {
+    if !app
+        .config()
+        .identifier
+        .starts_with("com.wuruoye.tokenbar.native.test.")
+    {
+        return Err("isolated test profile required".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let main = app
+            .get_webview_window("main")
+            .ok_or("missing primary WebView2")?;
+        let scope = Uuid::new_v4();
+        let expected = profile(&state(&app).dir, scope);
+        fs::create_dir_all(&expected).map_err(|e| e.to_string())?;
+        let account = WebviewWindowBuilder::new(
+            &app,
+            format!("workbuddy-reader-{scope}"),
+            WebviewUrl::External("about:blank".parse().unwrap()),
+        )
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .data_directory(expected.clone())
+        .disable_drag_drop_handler()
+        .on_navigation(|url| url.as_str() == "about:blank")
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(|e| e.to_string())?;
+        let valid = uses_profile(&account, &expected);
+        let shared = uses_profile(&main, &expected);
+        let _ = account.destroy();
+        erase_profile(expected);
+        if !valid || shared {
+            return Err(format!(
+                "WebView2 data directory mismatch: isolated={valid}, shared={shared}"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // Available only in a separately compiled, disposable UI-test executable.
 // Exercise the same JS observers, WebView2 return channel and Rust math without
 // connecting to a website or substituting the panel's IPC implementation.
@@ -515,24 +567,20 @@ pub async fn test_portal_sample(app: AppHandle, phase: String) -> Result<(), Str
         _ => return Err("unexpected phase".into()),
     };
     let window = app.get_webview_window("main").ok_or("missing panel")?;
-    if phase == "initial" {
-        let test_profile = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
-            .and_then(|p| fs::canonicalize(p).ok())
-            .ok_or("missing test user data directory")?;
-        let actual = effective_profile(&window).and_then(|p| p.canonicalize().ok());
-        if actual.as_ref() != Some(&test_profile) {
-            return Err("unexpected WebView2 test profile".into());
-        }
-    }
     let url = window.url().map_err(|e| e.to_string())?;
     let sample = include_str!("../../../tests/portal.sample.js").replace(
         "/* observers */",
         &format!("{BALANCE_SCRIPT}\n{LEDGER_SCRIPT}"),
     );
-    let expression = format!("({sample})({at}, {charged})");
-    let mut observed = Page::evaluate::<Observed>(&window, &url, &expression)
+    let expression = format!("(() => {{try {{return ({sample})({at}, {charged});}} catch (e) {{return JSON.stringify({{failure:String(e)}});}}}})()");
+    let result = Page::evaluate::<serde_json::Value>(&window, &url, &expression)
         .await?
         .ok_or("missing WebView2 sample")?;
+    if let Some(error) = result.get("failure") {
+        return Err(format!("test observer failed: {error}"));
+    }
+    let mut observed: Observed = serde_json::from_value(result)
+        .map_err(|error| format!("synthetic response did not decode: {error}"))?;
     let summary = observed
         .overview
         .summary

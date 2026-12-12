@@ -31,14 +31,23 @@ function ownedButtons(windows, pid) {
 }
 
 export async function verifyTaskbar(connection, pid, report) {
+  async function verifyFallback(reason) {
+    await connection.invoke("test_lifecycle_action", { action: "close-panel" });
+    await until(async () => !await shown(connection), "Panel did not hide before testing the tray fallback");
+    const state = await connection.invoke("test_lifecycle_status");
+    assert.equal(state.trayExists, true);
+    await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+    await until(() => shown(connection), "The tray Open action did not restore the panel");
+    report.push({ check: "tray Open fallback", outcome: "passed" });
+    report.push({ check: "physical taskbar", outcome: "skipped", reason });
+    console.log("PASS [tray Open action] SKIP [physical taskbar] " + reason);
+  }
   const preflight = desktop();
   if (!preflight.reason && process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
     preflight.reason = "Physical input is limited to the disposable GitHub-hosted runner.";
   }
   if (preflight.reason) {
-    report.push({ check: "physical taskbar", outcome: "skipped", reason: preflight.reason });
-    console.log("SKIP [physical taskbar] " + preflight.reason);
-    return;
+    return verifyFallback(preflight.reason);
   }
 
   const original = (await connection.invoke("get_dashboard")).settings;
@@ -66,7 +75,16 @@ export async function verifyTaskbar(connection, pid, report) {
       area(window.rect) > 0 && intersects(window.rect, shell.rect));
 
     await save({ ...original, ...settingsForTest, taskbarEnabled: true, taskbarPlatform: "codex" });
-    const status = await attach(platforms => platforms.length === 1 && platforms[0] === "codex");
+    const status = await until(async () => {
+      const current = await taskbar();
+      if (!current.attached && current.message?.includes("空位不足")) return current;
+      return current.attached && current.painted && current.platforms.length === 1 && current.platforms[0] === "codex" && current;
+    }, "Explorer has a taskbar but TokenBar reported neither a rendered column nor a lack of space");
+    if (!status.attached) {
+      assert.equal(status.segmentCount, 0);
+      await verifyFallback(status.message);
+      return;
+    }
     assert.deepEqual(status.platforms, ["codex"]);
     assert(contained(status.rect, status.taskbarRect));
     if (!await shown(connection)) {

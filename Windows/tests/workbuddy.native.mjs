@@ -5,6 +5,33 @@ import { setTimeout as delay } from "node:timers/promises";
 import { evidence, until } from "./native-harness.mjs";
 import { selectPlatform } from "./dashboard.native.mjs";
 
+export async function measurePanel(connection, count, platform, report) {
+  const samples = [];
+  const state = () => connection.invoke("test_lifecycle_status");
+  const shown = () => connection.invoke("plugin:window|is_visible", { label: "main" });
+  const first = await state();
+  for (let i = 0; i < count; i++) {
+    await connection.invoke("test_lifecycle_action", { action: "close-panel" });
+    await until(async () => !await shown(), "A repeated close failed to hide the panel");
+    const start = performance.now();
+    await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+    await connection.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+    samples.push(performance.now() - start);
+    assert.equal(await shown(), true);
+    if (platform === "workbuddy") {
+      await until(async () => (await state()).sand.still >= first.sand.still + i + 1,
+        "The reopened WorkBuddy panel did not resume from a new static frame");
+    }
+  }
+  samples.sort((a, b) => a - b);
+  const percentile = q => Math.round(samples[Math.ceil(samples.length * q) - 1]);
+  const last = await state();
+  assert.equal(last.pid, first.pid);
+  assert.equal(last.sand.flow, first.sand.flow, "Repeated opens replayed a historical charge");
+  report.push({ check: "warm open through second animation frame", outcome: "passed",
+    build: "ui-test", platform, count, medianMs: percentile(.5), p95Ms: percentile(.95), maxMs: percentile(1) });
+}
+
 export async function verifyWorkBuddy(connection, report) {
   const stats = async () => (await connection.invoke("test_lifecycle_status")).sand;
   const observe = phase => connection.invoke("test_portal_sample", { phase });
@@ -80,6 +107,8 @@ export async function verifyWorkBuddy(connection, report) {
   await delay(250);
   assert.equal((await stats()).tap, stopped.tap, "Reduced motion started the physics engine");
   await mode();
+  await until(async () => (await stats()).still > stopped.still + 1, "Motion preference did not reset the visible panel");
+  await measurePanel(connection, 20, "workbuddy", report);
   await connection.invoke("disconnect_workbuddy");
   assert.equal(await credits(), null);
   await selectPlatform(connection, "codex");
