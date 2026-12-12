@@ -17,10 +17,16 @@ public struct WorkBuddyCreditGroup: Codable, Equatable, Sendable {
 public struct WorkBuddyAccountCredits: Codable, Equatable, Sendable {
     public let remaining: Double
     public let groups: [WorkBuddyCreditGroup]
+    public internal(set) var ledger: WorkBuddyCreditLedger?
+    let accountScope: UUID?
 
-    public init(remaining: Double, groups: [WorkBuddyCreditGroup]) {
+    public init(
+        remaining: Double, groups: [WorkBuddyCreditGroup], ledger: WorkBuddyCreditLedger? = nil, accountScope: UUID? = nil)
+    {
         self.remaining = remaining
         self.groups = groups
+        self.ledger = ledger
+        self.accountScope = accountScope
     }
 }
 
@@ -44,6 +50,11 @@ public enum WorkBuddyQuotaServiceError: LocalizedError, Sendable {
     }
 }
 
+protocol WorkBuddyCreditLedgerProviding: QuotaProviding {
+    func currentAccountScope() async -> UUID?
+    func fetchCreditLedger(asOf: Date, expectedAccountScope: UUID) async throws -> WorkBuddyCreditLedger
+}
+
 public struct WorkBuddyQuotaService: QuotaProviding, Sendable {
     public let platform = TokenPlatform.workbuddy
 
@@ -51,6 +62,16 @@ public struct WorkBuddyQuotaService: QuotaProviding, Sendable {
 
     public func fetchQuota() async throws -> QuotaSnapshot {
         try await WorkBuddyAccountConnection.shared.fetchQuota()
+    }
+}
+
+extension WorkBuddyQuotaService: WorkBuddyCreditLedgerProviding {
+    func currentAccountScope() async -> UUID? {
+        await WorkBuddyAccountConnection.shared.currentAccountScope
+    }
+
+    func fetchCreditLedger(asOf: Date, expectedAccountScope: UUID) async throws -> WorkBuddyCreditLedger {
+        try await WorkBuddyAccountConnection.shared.fetchCreditLedger(asOf: asOf, expectedAccountScope: expectedAccountScope)
     }
 }
 
@@ -76,11 +97,12 @@ struct WorkBuddyPortalSummary: Decodable {
     private static let groupNames = [
         "plan_base": "套餐基础积分",
         "plan_bonus": "套餐赠送积分",
+        "model_exclusive": "模型专属积分",
         "addon": "购买积分",
         "benefit": "平台奖励积分",
     ]
 
-    func snapshot(at timestamp: Date) throws -> QuotaSnapshot {
+    func snapshot(at timestamp: Date, accountScope: UUID? = nil) throws -> QuotaSnapshot {
         guard let total = self.remaining ?? self.displayedRemaining, total.isFinite, total >= 0 else {
             throw WorkBuddyQuotaServiceError.invalidResponse
         }
@@ -112,7 +134,7 @@ struct WorkBuddyPortalSummary: Decodable {
             session: nil, weekly: nil, resetCredits: nil,
             updatedAt: timestamp, origin: .liveProvider,
             planType: self.displayedPlan ?? self.plan,
-            accountCredits: WorkBuddyAccountCredits(remaining: total, groups: groups))
+            accountCredits: WorkBuddyAccountCredits(remaining: total, groups: groups, accountScope: accountScope))
     }
 
     private static func portalDate(_ text: String) -> Date? {

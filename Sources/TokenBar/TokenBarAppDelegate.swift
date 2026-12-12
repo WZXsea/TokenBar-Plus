@@ -26,6 +26,8 @@ final class TokenBarAppDelegate: NSObject, NSApplicationDelegate {
                 ],
                 activityService: DemoActivityProvider(),
                 cache: nil,
+                quotaCache: ProcessInfo.processInfo.environment["TOKENBAR_DEMO_WORKBUDDY_CREDITS"] == "hourglass"
+                    ? DemoWorkBuddyCreditCache() : nil,
                 weeklyQuotaUsageCache: ProcessInfo.processInfo.environment["TOKENBAR_DEMO_QUOTA_DAYS"] == "1"
                     ? DemoQuotaDayHistoryCache() : nil)
         }

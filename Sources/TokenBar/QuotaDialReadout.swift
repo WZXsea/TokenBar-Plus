@@ -11,49 +11,36 @@ struct QuotaDialReadout: View {
     let distinguishesExpiredReset: Bool
 
     var body: some View {
-        let entries = QuotaDialLegend.entries(weekly: self.snapshot.weekly, days: self.days)
+        let history = QuotaDialHistory(weekly: self.snapshot.weekly, days: self.days)
         let pacing = self.pacing
         let size = DashboardLayout.gaugeSize(for: self.snapshot)
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 12) {
                 if self.snapshot.weekly?.gaugeUsedPercent != nil || self.snapshot.session?.gaugeUsedPercent != nil {
                     QuotaPaceGauge(
-                        segments: entries.map { QuotaGaugeSegment(percent: $0.percent, color: $0.color) },
+                        segments: history.segments,
+                        undatedPercent: history.undatedPercent,
                         showsWeekly: self.snapshot.weekly?.gaugeUsedPercent != nil,
                         sessionUsedPercent: self.snapshot.session?.gaugeUsedPercent,
                         expectedPercent: pacing?.expectedUsedPercent,
                         pointer: self.settings.quotaGaugePointer, mount: self.settings.quotaGaugeMount,
                         outline: self.settings.quotaGaugeOutline, entrance: self.entrance)
                         .frame(width: size, height: size)
-                        .accessibilityHidden(true)
+                        .help(history.gaugeHelp)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(history.gaugeHelp)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     if let weekly = self.snapshot.weekly {
                         self.balanceRow("本周剩余", window: weekly, tint: .blue, primary: true)
-                        if let used = weekly.gaugeUsedPercent {
-                            HStack(spacing: 6) {
-                                Text("已用 " + Self.percent(used))
-                                if let pacing {
-                                    Text("·")
-                                    Text("匀速 " + Self.percent(pacing.expectedUsedPercent))
-                                        .help(self.weekdaysOnly ? "截至本次采样，按工作日计算的周期进度" : "截至本次采样，整个额度周期经过的时间比例")
-                                }
-                            }
-                            .foregroundStyle(.secondary)
-                        }
-                        if let pacing {
-                            let delta = pacing.deltaPercentagePoints
-                            Text(Self.paceComparison(delta))
-                                .foregroundStyle(delta > 5 ? Color.pink : delta < -5 ? Color.mint : Color.secondary)
-                        }
-                        Text(self.resetText(weekly)).foregroundStyle(.secondary)
+                        self.resetRow(weekly, tint: .blue)
                     }
                     if let session = self.snapshot.session {
                         if self.snapshot.weekly != nil { Divider() }
                         self.balanceRow("5 小时剩余", window: session,
                             tint: Color(red: 0.06, green: 0.73, blue: 0.51), primary: self.snapshot.weekly == nil)
                             .help("内环表示 5 小时窗口内的已用比例")
-                        Text(self.resetText(session)).foregroundStyle(.secondary)
+                        self.resetRow(session, tint: Color(red: 0.06, green: 0.64, blue: 0.45))
                     }
                 }
                 .font(.system(size: 10))
@@ -61,12 +48,9 @@ struct QuotaDialReadout: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: size)
-            if !entries.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    self.legend(entries, showsValues: true)
-                    self.legend(entries, showsValues: false)
-                }
-                .frame(height: 14, alignment: .leading)
+            if !history.dates.isEmpty {
+                self.legend(history.dates)
+                    .frame(height: DashboardLayout.dayLegendHeight)
             }
         }
     }
@@ -94,39 +78,87 @@ struct QuotaDialReadout: View {
         }
     }
 
-    private func resetText(_ window: QuotaWindowSnapshot) -> String {
-        guard let reset = window.resetsAt else { return "重置时间待获取" }
-        if reset <= Date() {
-            return self.distinguishesExpiredReset ? "已到记录的重置时间 · 待确认" : "重置时间待获取"
+    private func resetRow(_ window: QuotaWindowSnapshot, tint: Color) -> some View {
+        TimelineView(.everyMinute) { timeline in
+            HStack(spacing: 5) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(width: 17, height: 17)
+                    .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityHidden(true)
+                if let reset = window.resetsAt, reset > timeline.date || self.distinguishesExpiredReset {
+                    let expired = reset <= timeline.date
+                    Text(expired || self.showsCachedReset ? "记录" : "重置").foregroundStyle(.secondary)
+                    Text(Self.resetTime(reset))
+                        .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                    Spacer(minLength: 2)
+                    Text(expired ? "待确认" : Self.resetCountdown(reset.timeIntervalSince(timeline.date)))
+                        .font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background((expired ? Color.orange : tint).opacity(0.12), in: Capsule())
+                        .accessibilityLabel(expired ? "已到记录的重置时间，待确认" : Self.resetCountdown(reset.timeIntervalSince(timeline.date)))
+                } else {
+                    Text("重置时间待获取").foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .accessibilityElement(children: .combine)
         }
-        return self.showsCachedReset ? "记录的重置时间 " + reset.compactQuotaTimeText : reset.compactFutureText + "重置"
     }
 
-    private func legend(_ entries: [QuotaDialLegend], showsValues: Bool) -> some View {
-        HStack(spacing: showsValues ? 10 : 5) {
+    private static func resetTime(_ date: Date) -> String {
+        date.formatted(.verbatim(
+            "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+            locale: Locale(identifier: "en_GB"), timeZone: .autoupdatingCurrent,
+            calendar: Calendar(identifier: .gregorian)))
+    }
+
+    private func legend(_ entries: [QuotaDialHistory.DateItem]) -> some View {
+        HStack(spacing: 2) {
             ForEach(entries) { entry in
                 HStack(spacing: 3) {
-                    Circle().fill(entry.color).frame(width: 5, height: 5)
-                    Text(showsValues ? entry.label + " " + entry.valueText : entry.label)
+                    if let value = entry.value {
+                        Circle().fill(entry.color.opacity(value > 0 ? 1 : 0.40))
+                            .frame(width: 5, height: 5)
+                    } else {
+                        Circle().strokeBorder(entry.color, lineWidth: 1)
+                            .frame(width: 5, height: 5)
+                    }
+                    Text(entry.label)
+                        .font(.system(size: 10, weight: entry.isToday ? .semibold : .regular))
+                        .foregroundStyle(entry.isToday ? Color.primary : .secondary)
+                        .monospacedDigit()
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
+                .background {
+                    if entry.isToday { Capsule().fill(entry.color.opacity(0.13)) }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(entry.help)
                 .help(entry.help)
             }
         }
-        .font(.system(size: 9.5)).monospacedDigit()
-        .foregroundStyle(.secondary)
-        .fixedSize()
     }
 
     private static func percent(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(0 ... 1))) + "%"
     }
 
-    private static func paceComparison(_ delta: Double) -> String {
-        if abs(delta) <= 5 { return "贴合匀速" }
-        let difference = abs(delta).formatted(.number.precision(.fractionLength(0 ... 1)))
-        return (delta > 0 ? "超前 " : "节余 ") + difference + " 个百分点"
+    private static func resetCountdown(_ interval: TimeInterval) -> String {
+        let minutes = Int(interval / 60)
+        switch minutes {
+        case ..<1: return "1 分钟内"
+        case 1..<60: return "余 \(minutes) 分钟"
+        case 60..<1_440:
+            let remainder = minutes % 60
+            return "余 \(minutes / 60) 小时" + (remainder > 0 ? " \(remainder) 分" : "")
+        default:
+            let hours = (minutes % 1_440) / 60
+            return "余 \(minutes / 1_440) 天" + (hours > 0 ? " \(hours) 小时" : "")
+        }
     }
 }
 
@@ -136,36 +168,60 @@ private extension QuotaWindowSnapshot {
     }
 }
 
-struct QuotaDialLegend: Identifiable {
-    let id: String
-    let label: String
-    let percent: Double
-    let color: Color
-    let valueText: String
-    let help: String
+struct QuotaDialHistory {
+    struct DateItem: Identifiable {
+        let id: String
+        let label: String
+        let color: Color
+        let isToday: Bool
+        let value: Double?
+        let help: String
+    }
 
-    static func entries(weekly: QuotaWindowSnapshot?, days: WeeklyQuotaDayBreakdown?) -> [Self] {
-        guard let total = weekly?.gaugeUsedPercent, total > 0 else { return [] }
-        var entries: [Self] = []
-        let remainder = days?.unattributedUsedPercentagePoints ?? total
-        if remainder > 1e-9 {
-            let value = Self.value(remainder)
-            entries.append(Self(id: "unattributed", label: "未分日", percent: remainder, color: .secondary,
-                valueText: value, help: "未分日 " + value + "，包括开始记录前的累计用量。"))
+    let segments: [QuotaGaugeSegment]
+    let dates: [DateItem]
+    let undatedPercent: Double
+
+    var gaugeHelp: String {
+        var text = "外环彩色胶囊按日期显示本周期已记录的额度增量。"
+        if self.undatedPercent > 1e-9 {
+            text += "细线表示累计额度，其中 " + Self.value(self.undatedPercent) + " 缺少分日记录。"
         }
-        if let days {
-            entries += days.days.map { day in
-                let today = day.date == days.todayDateKey
-                let prefix = day.usedPercentagePoints < 0.1 ? "" : days.wasAdjustedForQuotaCorrection ? "≈" : day.isPartial ? "≥" : ""
-                let value = prefix + Self.value(day.usedPercentagePoints)
-                let correction = days.wasAdjustedForQuotaCorrection ? "已按服务商修正后的总量折算。" : ""
-                let label = today ? "今天" : String(day.date.suffix(5)).replacingOccurrences(of: "-", with: "/")
-                return Self(id: day.date, label: label, percent: day.usedPercentagePoints,
-                    color: today ? Color(red: 0.961, green: 0.620, blue: 0.043) : Self.dayColor(day.date),
-                    valueText: value, help: value + "。" + day.menuHelpText + correction)
+        return text
+    }
+
+    init(weekly: QuotaWindowSnapshot?, days: WeeklyQuotaDayBreakdown?) {
+        guard let total = weekly?.gaugeUsedPercent else {
+            self.segments = []
+            self.dates = []
+            self.undatedPercent = 0
+            return
+        }
+        self.undatedPercent = days?.unattributedUsedPercentagePoints ?? total
+        guard let days else {
+            self.segments = []
+            self.dates = []
+            return
+        }
+        func color(_ date: String) -> Color {
+            date == days.todayDateKey ? Color(red: 0.961, green: 0.620, blue: 0.043) : Self.dayColor(date)
+        }
+        self.segments = days.days.map { QuotaGaugeSegment(percent: $0.usedPercentagePoints, color: color($0.date)) }
+        self.dates = days.statisticsDays.map { day in
+            let today = day.date == days.todayDateKey
+            let description: String
+            if let value = day.usedPercentagePoints {
+                description = "本周期已记录 " + Self.value(value)
+            } else {
+                description = "用量待记录"
             }
+            let detail = day.isPartial ? "，记录不完整" : ""
+            let correction = day.usedPercentagePoints != nil && days.wasAdjustedForQuotaCorrection ? "，已按服务商总量校正" : ""
+            return DateItem(id: day.date,
+                label: today ? "今天" : String(day.date.suffix(5)).replacingOccurrences(of: "-", with: "/"),
+                color: color(day.date), isToday: today, value: day.usedPercentagePoints,
+                help: day.date + " · " + description + detail + correction)
         }
-        return entries
     }
 
     private static func value(_ percent: Double) -> String {

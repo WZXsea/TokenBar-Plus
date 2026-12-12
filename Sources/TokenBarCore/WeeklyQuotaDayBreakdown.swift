@@ -1,9 +1,20 @@
 import Foundation
 
+public struct WeeklyQuotaCalendarDay: Equatable, Identifiable, Sendable {
+    public var id: String { self.date }
+
+    public let date: String
+    /// Nil when no usage can be assigned to this date with the available samples.
+    public let usedPercentagePoints: Double?
+    public let isPartial: Bool
+}
+
 /// Observed changes in the current quota window, grouped by the day of each sample.
 public struct WeeklyQuotaDayBreakdown: Equatable, Sendable {
-    /// Positive observed usage in chronological order, using the configured statistics time zone.
+    /// Positive observed usage in chronological order, including any date before `statisticsDays`.
     public let days: [WeeklyQuotaDailyUsage]
+    /// Seven consecutive dates in the configured statistics time zone, ending today.
+    public let statisticsDays: [WeeklyQuotaCalendarDay]
     /// The current date in the statistics time zone, formatted as yyyy-MM-dd.
     public let todayDateKey: String
     /// The portion of the provider's current total that could not be assigned to a date.
@@ -41,31 +52,52 @@ public struct WeeklyQuotaDayBreakdown: Equatable, Sendable {
             ? min(100, max(0, reported?.usedPercent ?? 0)) : 0
         let dateFormat = Date.ISO8601FormatStyle(timeZone: timeZone)
             .year().month().day().dateSeparator(.dash)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let today = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
         let todayKey = dateFormat.format(now)
+        let yesterdayKey = dateFormat.format(yesterday)
+        let dateKeys = (0 ..< 7).reversed().map { offset in
+            dateFormat.format(calendar.date(byAdding: .day, value: -offset, to: today) ?? today)
+        }
         self.todayDateKey = todayKey
         self.totalUsedPercent = total
 
         let duration = Double(reported?.windowMinutes ?? 0) * 60
         let windowEnd = reported?.resetsAt
         let windowStart = windowEnd?.addingTimeInterval(-duration)
-        guard let snapshot,
-              let weekly = reported,
-              weekly.usageKnown,
-              weekly.usedPercent.isFinite,
-              duration > 0,
+        let hasCurrentSample = if let snapshot, let weekly = reported,
+                                  let start = windowStart, let end = windowEnd {
+            weekly.usageKnown && weekly.usedPercent.isFinite && duration > 0
+                && end.timeIntervalSinceReferenceDate.isFinite && now >= start && now < end
+                && snapshot.updatedAt >= start && snapshot.updatedAt < end && snapshot.updatedAt <= now
+        } else {
+            false
+        }
+        let windowStartKey = hasCurrentSample ? windowStart.map { dateFormat.format($0) } : nil
+        let zeroThroughKey = hasCurrentSample && reported?.usedPercent == 0
+            ? snapshot.map { dateFormat.format($0.updatedAt) } : nil
+
+        func isKnownZero(_ date: String) -> Bool {
+            windowStartKey.map { date < $0 } == true || zeroThroughKey.map { date <= $0 } == true
+        }
+
+        guard hasCurrentSample,
+              let snapshot,
               let start = windowStart,
               let end = windowEnd,
-              end.timeIntervalSinceReferenceDate.isFinite,
               let history,
               history.validated() != nil,
-              now >= start, now < end,
-              snapshot.updatedAt >= start, snapshot.updatedAt < end,
-              snapshot.updatedAt <= now,
               history.matches(windowStart: start, windowEnd: end),
               let baseline = Self.continuousBaseline(
                   history: history, start: start, end: end, through: snapshot.updatedAt)
         else {
             self.days = []
+            self.statisticsDays = dateKeys.map { date in
+                WeeklyQuotaCalendarDay(date: date, usedPercentagePoints: isKnownZero(date) ? 0 : nil,
+                    isPartial: false)
+            }
             self.unattributedUsedPercentagePoints = total
             self.todayUsedPercentagePoints = nil
             self.yesterdayUsedPercentagePoints = nil
@@ -76,13 +108,9 @@ public struct WeeklyQuotaDayBreakdown: Equatable, Sendable {
             return
         }
 
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let today = calendar.startOfDay(for: now)
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
-        let yesterdayKey = dateFormat.format(yesterday)
         let baselineKey = dateFormat.format(baseline.sampledAt)
         let latestObservation = min(history.lastSampledAt, snapshot.updatedAt)
+        let latestKey = dateFormat.format(latestObservation)
         let firstDay = calendar.startOfDay(for: baseline.sampledAt)
         let latestDay = calendar.startOfDay(for: latestObservation)
         let todayKnown = firstDay <= today && latestDay >= today
@@ -109,6 +137,18 @@ public struct WeeklyQuotaDayBreakdown: Equatable, Sendable {
                 date: date, usedPercentagePoints: usage, isPartial: baseline.usedPercent > 0 && date == baselineKey)
         }
         self.days = days
+        let observedDays = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0) })
+        self.statisticsDays = dateKeys.map { date in
+            if let observed = observedDays[date] {
+                return WeeklyQuotaCalendarDay(date: date, usedPercentagePoints: observed.usedPercentagePoints,
+                    isPartial: observed.isPartial)
+            }
+            let hasKnownZero = isKnownZero(date) || (baseline.usedPercent == 0 && date <= baselineKey)
+            let isPartial = !hasKnownZero && baseline.usedPercent > 0 && date == baselineKey
+            let isCovered = baselineKey <= date && date <= latestKey
+            let usage: Double? = hasKnownZero || (isCovered && !isPartial) ? 0 : nil
+            return WeeklyQuotaCalendarDay(date: date, usedPercentagePoints: usage, isPartial: isPartial)
+        }
         self.unattributedUsedPercentagePoints = max(0, total - attributed)
         let todayValue = days.first(where: { $0.date == todayKey })?.usedPercentagePoints ?? 0
         let yesterdayValue = days.first(where: { $0.date == yesterdayKey })?.usedPercentagePoints ?? 0

@@ -8,6 +8,7 @@ struct QuotaGaugeSegment {
 
 struct QuotaPaceGauge: View {
     let segments: [QuotaGaugeSegment]
+    let undatedPercent: Double
     let showsWeekly: Bool
     let sessionUsedPercent: Double?
     let expectedPercent: Double?
@@ -76,7 +77,14 @@ struct QuotaPaceGauge: View {
         if self.showsWeekly {
             context.stroke(Self.circle(Self.center, radius: Self.outerRadius), with: .color(track),
                            lineWidth: Self.outerWidth)
-            var start = 0.0
+            // Keep the measured total visible even before day-level observations are available.
+            // Dated capsules start after the unsplit balance and keep their true angular lengths.
+            if self.undatedPercent > 1e-9 {
+                let total = min(100, self.undatedPercent + self.segments.reduce(0) { $0 + $1.percent })
+                Self.strokeArc(in: context, radius: Self.outerRadius, start: 0, end: total * progress,
+                               color: .blue.opacity(0.78), width: 2.6)
+            }
+            var start = self.undatedPercent
             for segment in self.segments where segment.percent.isFinite && segment.percent > 0 {
                 let end = min(100, start + segment.percent)
                 let startPosition = start * progress

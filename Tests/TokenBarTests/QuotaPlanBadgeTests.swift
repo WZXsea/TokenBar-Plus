@@ -51,10 +51,16 @@ struct QuotaPlanBadgeTests {
     @Test("A reset time without measured usage has no colored day or false percentage")
     func unknownUsage() {
         let window = QuotaWindowSnapshot(usedPercent: 0, windowMinutes: 10_080, resetsAt: Date(), usageKnown: false)
-        #expect(QuotaDialLegend.entries(weekly: window, days: nil).isEmpty)
-        let measured = QuotaDialLegend.entries(weekly: self.snapshot(plan: nil).weekly, days: nil)
-        #expect(measured.map(\.id) == ["unattributed"])
-        #expect(measured.map(\.percent) == [40])
+        #expect(QuotaDialHistory(weekly: window, days: nil).dates.isEmpty)
+        let snapshot = self.snapshot(plan: nil)
+        let breakdown = WeeklyQuotaDayBreakdown(snapshot: snapshot, history: nil, at: snapshot.updatedAt,
+            statisticsTimeZone: .utc)
+        let measured = QuotaDialHistory(weekly: snapshot.weekly, days: breakdown)
+        #expect(measured.dates.count == 7)
+        #expect(measured.dates.last?.isToday == true)
+        #expect(measured.dates.allSatisfy { $0.value == nil })
+        #expect(measured.segments.isEmpty)
+        #expect(measured.undatedPercent == 40)
     }
 
     private func snapshot(plan: String?, hasSession: Bool = false) -> QuotaSnapshot {

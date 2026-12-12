@@ -15,6 +15,7 @@ struct DashboardSummaryView: View {
     let accentColor: Color
     var sections: [TokenBarDashboardSection] = DashboardSummaryView.defaultSections
     var onConnectWorkBuddy: (() -> Void)?
+    var quotaPresentation: QuotaMenuPresentation?
 
     static func preferredHeight(
         quota: QuotaSnapshot?,
@@ -25,7 +26,8 @@ struct DashboardSummaryView: View {
         showsAntigravity: Bool,
         showsZCode: Bool = false,
         showsWorkBuddy: Bool = false,
-        sections: [TokenBarDashboardSection] = DashboardSummaryView.defaultSections) -> CGFloat
+        sections: [TokenBarDashboardSection] = DashboardSummaryView.defaultSections,
+        workBuddyDetailsExpanded: Bool = false) -> CGFloat
     {
         DashboardLayout.headerHeight(
             showsClaude: showsClaude,
@@ -38,7 +40,7 @@ struct DashboardSummaryView: View {
                     ? ActivitySummarySection.preferredHeight + 1
                     : DashboardSectionContentView.preferredHeight(
                         for: section, quota: quota, showsWeeklyUsage: sections.contains(.quota) && sections.contains(.weeklyReset),
-                        providesQuota: providesQuota, platform: platform))
+                        providesQuota: providesQuota, platform: platform, workBuddyDetailsExpanded: workBuddyDetailsExpanded))
             }
     }
 
@@ -80,7 +82,7 @@ struct DashboardSummaryView: View {
                         usesWeekdayWeeklyPacing: self.usesWeekdayWeeklyPacing,
                         accentColor: self.accentColor,
                         showsWeeklyUsage: self.sections.contains(.quota) && self.sections.contains(.weeklyReset),
-                        onConnectWorkBuddy: self.onConnectWorkBuddy)
+                        onConnectWorkBuddy: self.onConnectWorkBuddy, quotaPresentation: self.quotaPresentation)
                 }
             }
         }
@@ -109,6 +111,7 @@ struct DashboardSummaryView: View {
 @MainActor @Observable
 final class QuotaMenuPresentation {
     var openedAt: Date?
+    var workBuddyDetailsExpanded = false
 }
 
 /// The independently hosted, fixed-height summary sections used by the menu.
@@ -123,6 +126,12 @@ struct DashboardSectionContentView: View {
 
     var quotaSettings: TokenBarSettings = .shared
     var quotaPresentation: QuotaMenuPresentation?
+    var onWorkBuddyDetailsChanged: (() -> Void)?
+    @State private var standaloneDetailsExpanded = false
+
+    private var workBuddyDetailsExpanded: Bool {
+        self.quotaPresentation?.workBuddyDetailsExpanded ?? self.standaloneDetailsExpanded
+    }
 
     static func preferredHeight(
         for section: TokenBarDashboardSection,
@@ -130,12 +139,12 @@ struct DashboardSectionContentView: View {
         showsResetCredits: Bool = true,
         showsWeeklyUsage: Bool = false,
         providesQuota: Bool = true,
-        platform: TokenPlatform = .codex) -> CGFloat
+        platform: TokenPlatform = .codex, workBuddyDetailsExpanded: Bool = false) -> CGFloat
     {
         switch section {
         case .speed: SpeedSummarySection.preferredHeight + 1
         case .quota where platform == .workbuddy:
-            WorkBuddyCreditsSection.preferredHeight(for: quota?.accountCredits) + 1
+            WorkBuddyCreditsSection.preferredHeight(for: quota?.accountCredits, expanded: workBuddyDetailsExpanded) + 1
         case .quota:
             DashboardLayout.quotaHeight(quota: quota) + 1
                 + (showsWeeklyUsage ? 40 : 0)
@@ -157,7 +166,8 @@ struct DashboardSectionContentView: View {
             let height = Self.preferredHeight(
                 for: self.section, quota: quota, showsResetCredits: self.showsResetCredits,
                 showsWeeklyUsage: self.showsWeeklyUsage,
-                providesQuota: self.model.providesQuota(for: platform), platform: platform)
+                providesQuota: self.model.providesQuota(for: platform), platform: platform,
+                workBuddyDetailsExpanded: self.workBuddyDetailsExpanded)
             VStack(spacing: 0) {
                 Divider().padding(.horizontal, 12).frame(height: 1)
                 self.sectionContent
@@ -181,7 +191,18 @@ struct DashboardSectionContentView: View {
                 platform: platform,
                 accentColor: self.accentColor)
         case .quota where platform == .workbuddy:
-            WorkBuddyCreditsSection(state: quotaState, accentColor: self.accentColor, onConnect: self.onConnectWorkBuddy)
+            WorkBuddyCreditsSection(
+                state: quotaState, reading: self.model.workBuddyCreditReading(), menuOpenedAt: self.quotaPresentation?.openedAt,
+                dailyCharges: self.model.workBuddyDailyCharges(count: WorkBuddyDailyChargesSection.dayCount),
+                statisticsTimeZone: self.model.historyTimeZone, accentColor: self.accentColor,
+                expanded: self.workBuddyDetailsExpanded, onConnect: self.onConnectWorkBuddy, onToggle: {
+                    if let presentation = self.quotaPresentation {
+                        presentation.workBuddyDetailsExpanded.toggle()
+                    } else {
+                        self.standaloneDetailsExpanded.toggle()
+                    }
+                    self.onWorkBuddyDetailsChanged?()
+                })
         case .quota:
             QuotaSummarySection(
                 state: quotaState,
@@ -342,9 +363,11 @@ enum DashboardLayout {
         quota.weekly != nil && quota.session != nil ? 116 : 98
     }
 
+    static let dayLegendHeight: CGFloat = 18
+
     static func showsDayLegend(for quota: QuotaSnapshot) -> Bool {
         guard let weekly = quota.weekly else { return false }
-        return weekly.usageKnown && weekly.usedPercent.isFinite && weekly.usedPercent > 0
+        return weekly.usageKnown && weekly.usedPercent.isFinite
     }
 
     static func quotaHeight(quota: QuotaSnapshot?) -> CGFloat {
@@ -353,7 +376,7 @@ enum DashboardLayout {
             return self.unavailableQuotaHeight + creditHeight
         }
         // Header, its spacing and the two vertical insets surround the fixed-size dial.
-        return 36 + self.gaugeSize(for: quota) + (self.showsDayLegend(for: quota) ? 18 : 0) + creditHeight
+        return 36 + self.gaugeSize(for: quota) + (self.showsDayLegend(for: quota) ? self.dayLegendHeight + 4 : 0) + creditHeight
     }
 }
 
@@ -490,7 +513,7 @@ struct QuotaPlanBadgePresentation: Equatable {
     }
 }
 
-private struct QuotaPlanBadge: View {
+struct QuotaPlanBadge: View {
     let presentation: QuotaPlanBadgePresentation
 
     var body: some View {
@@ -524,92 +547,6 @@ private struct QuotaPlanBadge: View {
         .help(self.presentation.helpText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("套餐：\(self.presentation.title)")
-    }
-}
-
-private struct WorkBuddyCreditsSection: View {
-    let state: DashboardSourceState<QuotaSnapshot>
-    let accentColor: Color
-    let onConnect: (() -> Void)?
-
-    static func preferredHeight(for credits: WorkBuddyAccountCredits?) -> CGFloat {
-        credits.map { 58 + CGFloat($0.groups.count) * 18 } ?? 48
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("积分余额")
-                    .font(.system(size: 12, weight: .semibold))
-                if let plan = QuotaPlanBadgePresentation(snapshot: self.state.value) {
-                    QuotaPlanBadge(presentation: plan)
-                        .frame(height: 14)
-                }
-                Spacer()
-                if let error = self.state.errorMessage {
-                    let needsLogin = error == WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription
-                    Text(needsLogin ? "待连接" : "刷新失败")
-                        .font(.system(size: 10))
-                        .foregroundStyle(needsLogin ? Color.secondary : .orange)
-                        .help(error)
-                } else if self.state.isRefreshing {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
-                if let onConnect = self.onConnect, !self.state.isRefreshing,
-                   self.state.value?.accountCredits == nil || self.state.errorMessage != nil {
-                    Button(action: onConnect) {
-                        Label("连接 WorkBuddy 官网", systemImage: "arrow.up.right.square")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(self.accentColor)
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if let snapshot = self.state.value, let credits = snapshot.accountCredits {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(self.points(credits.remaining))
-                        .font(.system(size: 19, weight: .semibold, design: .rounded))
-                        .foregroundStyle(self.accentColor)
-                        .monospacedDigit()
-                    Text("积分")
-                    Spacer()
-                    Text("\(self.state.errorMessage == nil ? "采样于" : "上次采样") \(snapshot.updatedAt.compactQuotaTimeText)")
-                }
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-
-                ForEach(credits.groups.indices, id: \.self) { index in
-                    let group = credits.groups[index]
-                    HStack(spacing: 6) {
-                        Text(group.name)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let expiry = group.expiresAt {
-                            Text([group.dateLabel, expiry.compactQuotaTimeText].compactMap { $0 }.joined(separator: " "))
-                                .foregroundStyle(.secondary)
-                                .help(expiry.formatted(date: .long, time: .shortened))
-                        }
-                        Text("\(self.points(group.remaining)) 积分")
-                            .monospacedDigit()
-                    }
-                    .font(.system(size: 10.5))
-                    .frame(height: 13)
-                }
-            } else {
-                InlinePlaceholder(text: self.state.isRefreshing ? "正在获取积分余额…" : "积分快照待获取")
-                    .help(self.state.errorMessage ?? "积分余额待获取")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-    }
-
-    private func points(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(0...2)))
     }
 }
 

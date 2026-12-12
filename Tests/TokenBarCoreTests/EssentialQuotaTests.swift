@@ -315,6 +315,11 @@ struct EssentialQuotaDayTests {
         #expect(result.unattributedUsedPercentagePoints == 20)
         #expect(result.days == [WeeklyQuotaDailyUsage(
             date: "2026-08-19", usedPercentagePoints: 3, isPartial: true)])
+        #expect(result.statisticsDays.map(\.date) == [
+            "2026-08-13", "2026-08-14", "2026-08-15", "2026-08-16", "2026-08-17", "2026-08-18", "2026-08-19",
+        ])
+        #expect(result.statisticsDays.map(\.usedPercentagePoints) == [0, 0, 0, 0, nil, nil, 3])
+        #expect(result.statisticsDays.last?.isPartial == true)
     }
 
     @Test("legacy duplicate baselines preserve today's observed usage")
@@ -366,8 +371,46 @@ struct EssentialQuotaDayTests {
         #expect(result.todayUsedPercentagePoints == 15)
         #expect(result.yesterdayUsedPercentagePoints == 0)
         #expect(result.earlierUsedPercentagePoints == 23)
+        #expect(result.statisticsDays.map(\.usedPercentagePoints) == [0, 0, 5, 0, 8, 0, 15])
         let attributed = result.days.reduce(0) { $0 + $1.usedPercentagePoints }
         #expect(100 - attributed - result.unattributedUsedPercentagePoints == current.weekly?.remainingPercent)
+    }
+
+    @Test("keeps a partial eighth date in observed usage while showing seven calendar days")
+    func keepsTheEighthDateInObservedUsage() throws {
+        let cycleStart = start.addingTimeInterval(4 * 3_600)
+        let first = snapshot(0, hour: 1, cycleStart: cycleStart)
+        let current = snapshot(7, hour: 166, cycleStart: cycleStart)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: first))
+            .recording(snapshot(5, hour: 2, cycleStart: cycleStart))
+            .recording(current)
+        let result = breakdown(current, history: history, hour: 171)
+
+        #expect(result.days.map(\.date) == ["2026-08-17", "2026-08-24"])
+        #expect(result.days.map(\.usedPercentagePoints) == [5, 2])
+        #expect(result.unattributedUsedPercentagePoints == 0)
+        #expect(result.statisticsDays.count == 7)
+        #expect(result.statisticsDays.first?.date == "2026-08-18")
+        #expect(result.statisticsDays.last?.date == "2026-08-24")
+        #expect(result.statisticsDays.map(\.usedPercentagePoints) == [0, 0, 0, 0, 0, 0, 2])
+    }
+
+    @Test("distinguishes confirmed zero, unobserved dates and a partial day with no measured increase")
+    func distinguishesZerosFromMissingObservations() throws {
+        let current = snapshot(20, hour: 25)
+        let history = try #require(WeeklyQuotaUsageHistory.starting(with: current))
+        let partial = breakdown(current, history: history, hour: 26)
+        #expect(partial.statisticsDays.map(\.usedPercentagePoints) == [0, 0, 0, 0, 0, nil, nil])
+        #expect(partial.statisticsDays.last?.isPartial == true)
+
+        let zero = snapshot(0, hour: 25)
+        let staleZero = breakdown(zero, history: nil, hour: 49)
+        #expect(staleZero.statisticsDays.map(\.usedPercentagePoints) == [0, 0, 0, 0, 0, 0, nil])
+        #expect(breakdown(current, history: nil, hour: 49).statisticsDays.map(\.usedPercentagePoints)
+            == [0, 0, 0, 0, nil, nil, nil])
+        #expect(breakdown(current, history: history, hour: 168).statisticsDays.allSatisfy {
+            $0.usedPercentagePoints == nil
+        })
     }
 
     @Test("excludes observations from a previous cycle even when both cycles share a date")

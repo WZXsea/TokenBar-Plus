@@ -135,7 +135,20 @@ struct DemoAntigravityQuotaProvider: QuotaProviding {
     }
 }
 
+struct DemoWorkBuddyCreditCache: QuotaSnapshotCaching {
+    func loadQuotas() async throws -> [TokenPlatform: QuotaSnapshot] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return [.workbuddy: QuotaSnapshot(session: nil, weekly: nil, resetCredits: nil,
+            updatedAt: calendar.startOfDay(for: Date()),
+            accountCredits: WorkBuddyAccountCredits(remaining: 4_000, groups: [],
+                accountScope: DemoWorkBuddyQuotaProvider.accountScope))]
+    }
+    func saveQuotas(_ snapshots: [TokenPlatform: QuotaSnapshot]) async throws {}
+}
+
 struct DemoWorkBuddyQuotaProvider: QuotaProviding {
+    static let accountScope = UUID()
     let platform = TokenPlatform.workbuddy
 
     func fetchQuota() async throws -> QuotaSnapshot {
@@ -144,6 +157,19 @@ struct DemoWorkBuddyQuotaProvider: QuotaProviding {
                           userInfo: [NSLocalizedDescriptionKey: "WorkBuddy 积分暂时无法读取。"])
         }
         let now = Date()
+        if ProcessInfo.processInfo.environment["TOKENBAR_DEMO_WORKBUDDY_CREDITS"] == "hourglass" {
+            let ledger = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_WORKBUDDY_LEDGER"] == "1"
+                ? Self.ledger(asOf: now) : nil
+            let credits = WorkBuddyAccountCredits(remaining: 3531.82, groups: [
+                WorkBuddyCreditGroup(name: "平台奖励积分", remaining: 3031.82,
+                    expiresAt: now.addingTimeInterval(2 * 86400), dateLabel: "最近到期"),
+                WorkBuddyCreditGroup(name: "套餐基础积分", remaining: 500,
+                    expiresAt: now.addingTimeInterval(20 * 86400), dateLabel: "下次刷新"),
+                WorkBuddyCreditGroup(name: "model_exclusive", remaining: 0, expiresAt: nil),
+            ], ledger: ledger, accountScope: Self.accountScope)
+            return QuotaSnapshot(session: nil, weekly: nil, resetCredits: nil,
+                updatedAt: now, planType: "体验版", accountCredits: credits)
+        }
         let object: [String: Any] = [
             "planType": "Pro",
             "accountCredits": [
@@ -159,6 +185,20 @@ struct DemoWorkBuddyQuotaProvider: QuotaProviding {
         return try JSONDecoder().decode(
             QuotaSnapshot.self,
             from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private static func ledger(asOf: Date) -> WorkBuddyCreditLedger {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let today = calendar.startOfDay(for: asOf)
+        let noonFiveDaysAgo = today.addingTimeInterval(-4.5 * 86_400)
+        return WorkBuddyCreditLedger(asOf: asOf, coveredFrom: noonFiveDaysAgo, events: [
+            WorkBuddyCreditEvent(at: noonFiveDaysAgo, charged: 88),
+            WorkBuddyCreditEvent(at: today.addingTimeInterval(-3.5 * 86_400), charged: 345.2),
+            WorkBuddyCreditEvent(at: today.addingTimeInterval(-1.5 * 86_400), charged: 38.74),
+            WorkBuddyCreditEvent(at: today.addingTimeInterval(-0.5 * 86_400), charged: 179.56),
+            WorkBuddyCreditEvent(at: asOf, charged: 268.45),
+        ])
     }
 }
 
@@ -845,6 +885,8 @@ enum DemoPreviewRenderer {
                 value.split(separator: ",")
                     .compactMap { TokenBarDashboardSection(rawValue: String($0)) }
             } ?? DashboardSummaryView.defaultSections
+        let quotaPresentation = QuotaMenuPresentation()
+        quotaPresentation.workBuddyDetailsExpanded = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_CREDIT_DETAILS"] == "1"
         let height = DashboardSummaryView.preferredHeight(
             quota: model.quotaState(for: model.scope.platform).value,
             providesQuota: model.providesQuota(for: model.scope.platform),
@@ -854,7 +896,7 @@ enum DemoPreviewRenderer {
             showsAntigravity: showsAntigravity,
             showsZCode: showsZCode,
             showsWorkBuddy: showsWorkBuddy,
-            sections: sections)
+            sections: sections, workBuddyDetailsExpanded: quotaPresentation.workBuddyDetailsExpanded)
         let scheme: ColorScheme = ProcessInfo.processInfo.environment["TOKENBAR_DEMO_COLOR_SCHEME"] == "dark" ? .dark : .light
         let content = DashboardSummaryView(
             model: model,
@@ -866,7 +908,7 @@ enum DemoPreviewRenderer {
             usesWeekdayWeeklyPacing: false,
             accentColor: .purple,
             sections: sections,
-            onConnectWorkBuddy: {})
+            onConnectWorkBuddy: {}, quotaPresentation: quotaPresentation)
             .frame(width: 384, height: height, alignment: .top)
             .background(scheme == .dark ? Color(nsColor: .darkGray) : Color.white)
             .environment(\.colorScheme, scheme)

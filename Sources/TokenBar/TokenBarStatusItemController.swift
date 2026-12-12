@@ -262,6 +262,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         if menu === self.rootMenu {
             self.isRootMenuOpen = false
             self.quotaPresentation.openedAt = nil
+            self.quotaPresentation.workBuddyDetailsExpanded = false
             self.statusSpeedCarousel.menuIsOpen = false
             self.removeShortcutMonitor()
         }
@@ -721,7 +722,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
                 providesQuota: self.model.providesQuota(for: scope.platform),
-                platform: scope.platform))
+                platform: scope.platform, workBuddyDetailsExpanded: self.quotaPresentation.workBuddyDetailsExpanded))
         }
         self.summaryItems[.quota]?.isHidden = !self.model.providesQuota(for: scope.platform)
         self.summaryItems[.weeklyReset]?.isHidden = !self.model.providesQuota(for: scope.platform) || scope == .workbuddy
@@ -853,7 +854,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
                 providesQuota: self.model.providesQuota(for: self.model.scope.platform),
-                platform: self.model.scope.platform)
+                platform: self.model.scope.platform, workBuddyDetailsExpanded: self.quotaPresentation.workBuddyDetailsExpanded)
             let content = DashboardSectionContentView(
                 section: section,
                 model: self.model,
@@ -862,7 +863,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
                 showsResetCredits: false,
                 showsWeeklyUsage: section == .quota && self.mergesWeeklyUsageIntoQuota,
                 onConnectWorkBuddy: section == .quota ? { [weak self] in self?.connectWorkBuddy() } : nil,
-                quotaSettings: self.settings, quotaPresentation: self.quotaPresentation)
+                quotaSettings: self.settings, quotaPresentation: self.quotaPresentation,
+                onWorkBuddyDetailsChanged: { [weak self] in self?.updateOverviewHeight() })
                 .frame(width: Self.menuWidth, alignment: .top)
             let host = FixedMenuHostingView(
                 rootView: AnyView(content),

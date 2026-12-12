@@ -17,10 +17,12 @@ private enum QuotaRefreshResult: Sendable {
     case success(TokenPlatform, QuotaSnapshot)
     case cancelled(TokenPlatform)
     case failure(TokenPlatform, String, discardCachedQuota: Bool)
+    case workBuddyLedger(snapshotAt: Date, accountScope: UUID, Result<WorkBuddyCreditLedger, WorkBuddyQuotaServiceError>)
 
     var platform: TokenPlatform {
         switch self {
         case let .success(platform, _), let .failure(platform, _, _), let .cancelled(platform): platform
+        case .workBuddyLedger: .workbuddy
         }
     }
 }
@@ -69,7 +71,7 @@ public final class DashboardModel {
     @ObservationIgnored private let weeklyQuotaUsageCache: (any WeeklyQuotaUsageCaching)?
     @ObservationIgnored private var quotaRefreshInterval: Duration
     @ObservationIgnored private var activityRefreshInterval: Duration
-    @ObservationIgnored private var statisticsTimeZone: TokenBarStatisticsTimeZone
+    private var statisticsTimeZone: TokenBarStatisticsTimeZone
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let calendar: Calendar
@@ -166,19 +168,41 @@ public final class DashboardModel {
             }
         }
         var seededWeeklyQuotaUsage = false
+        var shouldSaveQuotaCache = false
         if let cachedQuotas = try? await self.quotaCache?.loadQuotas() {
+            let workBuddyService = self.quotaServices[.workbuddy] as? any WorkBuddyCreditLedgerProviding
+            let workBuddyScope = await workBuddyService?.currentAccountScope()
+            shouldSaveQuotaCache = cachedQuotas[.workbuddy] != nil
+                && self.quotaAccountGeneration[.workbuddy] != nil
             for (platform, snapshot) in cachedQuotas
                 where self.quotaServices[platform] != nil
                     && self.quotaAccountGeneration[platform] == nil
                     && self.quotaState(for: platform).value == nil
             {
+                var snapshot = snapshot
+                if platform == .workbuddy, workBuddyService != nil,
+                   workBuddyScope == nil || workBuddyScope != snapshot.accountCredits?.accountScope
+                {
+                    shouldSaveQuotaCache = true
+                    continue
+                }
+                if platform == .workbuddy, snapshot.workBuddyCreditBaseline == nil {
+                    snapshot = self.workBuddyCreditPacing.restoring(snapshot)
+                    shouldSaveQuotaCache = shouldSaveQuotaCache || snapshot.workBuddyCreditBaseline != nil
+                }
                 seededWeeklyQuotaUsage = self.recordWeeklyQuotaUsage(snapshot, for: platform)
                     || seededWeeklyQuotaUsage
-                self.setQuotaState(DashboardSourceState(value: snapshot), for: platform)
+                let current = self.quotaState(for: platform)
+                self.setQuotaState(DashboardSourceState(
+                    value: snapshot, isRefreshing: current.isRefreshing, errorMessage: current.errorMessage),
+                    for: platform)
                 if self.quotaRefreshEnabledPlatforms.contains(platform) {
                     _ = self.quotaResetDetector.observe(snapshot, for: platform)
                 }
             }
+        }
+        if shouldSaveQuotaCache {
+            try? await self.quotaCache?.saveQuotas(self.quotaSnapshots())
         }
         if seededWeeklyQuotaUsage {
             try? await self.weeklyQuotaUsageCache?.saveWeeklyQuotaUsage(
@@ -360,11 +384,43 @@ public final class DashboardModel {
                 else { continue }
                 switch result {
                 case let .success(platform, snapshot):
-                    self.acceptQuotaSnapshot(
+                    let accepted = self.acceptQuotaSnapshot(
                         snapshot,
                         mergingFrom: previous[platform]?.value,
                         for: platform)
-                    savedSnapshot = true
+                    savedSnapshot = accepted || savedSnapshot
+                    if platform == .workbuddy, accepted, snapshot.accountCredits?.ledger == nil,
+                       let accountScope = snapshot.accountCredits?.accountScope,
+                       let service = pending[platform] as? any WorkBuddyCreditLedgerProviding
+                    {
+                        group.addTask {
+                            let result: Result<WorkBuddyCreditLedger, WorkBuddyQuotaServiceError>
+                            do {
+                                let ledger = try await service.fetchCreditLedger(
+                                    asOf: snapshot.updatedAt, expectedAccountScope: accountScope)
+                                try Task.checkCancellation()
+                                result = .success(ledger)
+                            } catch WorkBuddyQuotaServiceError.authorizationRequired where !Task.isCancelled {
+                                result = .failure(.authorizationRequired)
+                            } catch {
+                                result = .failure(.requestUnavailable)
+                            }
+                            return .workBuddyLedger(snapshotAt: snapshot.updatedAt, accountScope: accountScope, result)
+                        }
+                    }
+                case let .workBuddyLedger(snapshotAt, accountScope, ledger):
+                    guard let current = self.quotaState(for: .workbuddy).value,
+                          current.accountCredits?.accountScope == accountScope
+                    else { continue }
+                    switch ledger {
+                    case let .success(ledger):
+                        savedSnapshot = self.acceptWorkBuddyLedger(ledger, forSnapshotAt: snapshotAt) || savedSnapshot
+                    case .failure(.authorizationRequired) where current.updatedAt == snapshotAt:
+                        self.discardWorkBuddyAuthorization()
+                        savedSnapshot = true
+                    case .failure:
+                        break
+                    }
                 case let .cancelled(platform):
                     if self.lastQuotaRefreshAttemptAt[platform] == attemptedAt {
                         self.lastQuotaRefreshAttemptAt.removeValue(forKey: platform)
@@ -372,10 +428,15 @@ public final class DashboardModel {
                     let state = previous[platform] ?? DashboardSourceState()
                     self.setQuotaState(state, for: platform)
                 case let .failure(platform, message, discardCachedQuota):
-                    if discardCachedQuota, previous[platform]?.value != nil { savedSnapshot = true }
+                    let current = self.quotaState(for: platform).value
+                    if platform == .workbuddy, discardCachedQuota {
+                        self.discardWorkBuddyAuthorization()
+                        savedSnapshot = true
+                        continue
+                    }
                     self.setQuotaState(
                         DashboardSourceState(
-                            value: discardCachedQuota ? nil : previous[platform]?.value,
+                            value: discardCachedQuota ? nil : current,
                             errorMessage: message),
                         for: platform)
                 }
@@ -390,6 +451,23 @@ public final class DashboardModel {
 
     public func quotaState(for platform: TokenPlatform) -> DashboardSourceState<QuotaSnapshot> {
         self.quotas[platform] ?? DashboardSourceState()
+    }
+
+    public func workBuddyCreditReading() -> WorkBuddyCreditReading? {
+        guard let snapshot = self.quotaState(for: .workbuddy).value else { return nil }
+        return self.workBuddyCreditPacing.reading(for: snapshot, at: self.now())
+    }
+
+    public func workBuddyDailyCharges(count: Int) -> [WorkBuddyDailyCharge] {
+        WorkBuddyCreditLedger.days(
+            endingAt: self.now(), count: count, timeZone: self.historyTimeZone,
+            ledger: self.quotaState(for: .workbuddy).value?.accountCredits?.ledger)
+    }
+
+    private var workBuddyCreditPacing: WorkBuddyCreditPacing {
+        WorkBuddyCreditPacing(
+            statisticsTimeZone: self.statisticsTimeZone,
+            timeZone: self.statisticsTimeZone == .utc ? self.historyTimeZone : .current)
     }
 
     /// Antigravity publishes no local quota window, so its tab drops the quota
@@ -441,7 +519,19 @@ public final class DashboardModel {
         _ snapshot: QuotaSnapshot,
         mergingFrom previous: QuotaSnapshot?,
         for platform: TokenPlatform)
+        -> Bool
     {
+        if platform == .workbuddy {
+            let current = self.quotaState(for: platform).value
+            let scope = snapshot.accountCredits?.accountScope
+            let previousAccount = scope != nil && scope == current?.accountCredits?.accountScope ? current : nil
+            var accepted = self.workBuddyCreditPacing.recording(snapshot, after: previousAccount)
+            if let previousLedger = previousAccount?.accountCredits?.ledger, let credits = accepted?.accountCredits {
+                accepted?.accountCredits?.ledger = credits.ledger.map { previousLedger.merging(with: $0) } ?? previousLedger
+            }
+            self.setQuotaState(DashboardSourceState(value: accepted ?? current), for: platform)
+            return accepted != nil
+        }
         let snapshot = Self.mergingMissingResetDates(
             in: snapshot,
             from: previous,
@@ -457,6 +547,26 @@ public final class DashboardModel {
         for event in events {
             self.quotaResetHandler?(event)
         }
+        return true
+    }
+
+    private func acceptWorkBuddyLedger(_ ledger: WorkBuddyCreditLedger, forSnapshotAt snapshotAt: Date) -> Bool {
+        let state = self.quotaState(for: .workbuddy)
+        guard var snapshot = state.value, let credits = snapshot.accountCredits else { return false }
+        let merged = credits.ledger.map { current in
+            snapshot.updatedAt == snapshotAt ? current.merging(with: ledger) : ledger.merging(with: current)
+        } ?? ledger
+        guard merged != credits.ledger else { return false }
+        snapshot.accountCredits?.ledger = merged
+        self.setQuotaState(DashboardSourceState(
+            value: snapshot, isRefreshing: state.isRefreshing, errorMessage: state.errorMessage), for: .workbuddy)
+        return true
+    }
+
+    private func discardWorkBuddyAuthorization() {
+        self.quotaAccountGeneration[.workbuddy, default: 0] += 1
+        self.setQuotaState(DashboardSourceState(
+            errorMessage: WorkBuddyQuotaServiceError.authorizationRequired.localizedDescription), for: .workbuddy)
     }
 
     @discardableResult

@@ -287,7 +287,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public let updatedAt: Date
     public let origin: QuotaSnapshotOrigin?
     public let planType: String?
-    public let accountCredits: WorkBuddyAccountCredits?
+    public internal(set) var accountCredits: WorkBuddyAccountCredits?
+    var workBuddyCreditBaseline: WorkBuddyCreditBaseline?
 
     public init(
         session: QuotaWindowSnapshot?,

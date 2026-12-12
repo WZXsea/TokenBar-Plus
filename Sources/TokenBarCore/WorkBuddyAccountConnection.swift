@@ -15,6 +15,7 @@ public final class WorkBuddyAccountConnection: NSObject {
 
     static let portalURL = URL(string: "https://www.workbuddy.cn/profile/credits-usage")!
     private static let enablementKey = "WorkBuddyPortalConnectionEnabled"
+    private static let scopeKey = "WorkBuddyPortalAccountScope"
     private static let dataStoreID = UUID(uuidString: "D6F4AD25-5B20-44E6-83B8-265EBAD6620D")!
     private static let portalHost = "www.workbuddy.cn"
     private static let loginHosts: Set<String> = [
@@ -27,6 +28,17 @@ public final class WorkBuddyAccountConnection: NSObject {
     private var loginWindow: NSWindow?
     private var popupWindows: [ObjectIdentifier: NSWindow] = [:]
     private var generation = UUID()
+    private var latestBalanceAt = Date.distantPast
+
+    /// The dedicated website profile can switch users only in the connection window.
+    var currentAccountScope: UUID? {
+        let defaults = UserDefaults.standard
+        guard !self.isAuthorizing, defaults.bool(forKey: Self.enablementKey) else { return nil }
+        if let value = defaults.string(forKey: Self.scopeKey), let scope = UUID(uuidString: value) { return scope }
+        let scope = UUID()
+        defaults.set(scope.uuidString, forKey: Self.scopeKey)
+        return scope
+    }
 
     public func showLogin() {
         if let loginWindow = self.loginWindow {
@@ -36,8 +48,10 @@ public final class WorkBuddyAccountConnection: NSObject {
         }
 
         self.generation = UUID()
+        self.latestBalanceAt = .distantPast
+        UserDefaults.standard.set(self.generation.uuidString, forKey: Self.scopeKey)
         UserDefaults.standard.set(true, forKey: Self.enablementKey)
-        let webView = WKWebView(frame: .zero, configuration: self.configuration(observesCredits: false))
+        let webView = WKWebView(frame: .zero, configuration: self.configuration())
         webView.navigationDelegate = self
         webView.uiDelegate = self
         let window = self.makeWindow(for: webView, size: NSSize(width: 1050, height: 760))
@@ -52,12 +66,12 @@ public final class WorkBuddyAccountConnection: NSObject {
 
     func fetchQuota() async throws -> QuotaSnapshot {
         guard !self.isAuthorizing else { throw WorkBuddyQuotaServiceError.authorizationInProgress }
-        guard UserDefaults.standard.bool(forKey: Self.enablementKey) else {
+        guard let scope = self.currentAccountScope else {
             throw WorkBuddyQuotaServiceError.authorizationRequired
         }
 
         let generation = self.generation
-        let webView = WKWebView(frame: .zero, configuration: self.configuration(observesCredits: true))
+        let webView = WKWebView(frame: .zero, configuration: self.configuration(observationScript: Self.creditScript))
         let navigation = WorkBuddyPortalNavigation()
         webView.navigationDelegate = navigation
         defer { webView.stopLoading() }
@@ -82,7 +96,7 @@ public final class WorkBuddyAccountConnection: NSObject {
                         observed = (summary, obtainedAt)
                         // The official view fills group dates after the resource summary request returns.
                         if summary.displayedRemaining != nil {
-                            return try summary.snapshot(at: obtainedAt)
+                            return try self.confirmedBalance(summary, at: obtainedAt, scope: scope)
                         }
                     } else if observation.needsLogin {
                         throw self.handlePortalError(.authorizationRequired)
@@ -95,24 +109,96 @@ public final class WorkBuddyAccountConnection: NSObject {
         }
         guard generation == self.generation else { throw CancellationError() }
         if let observed {
-            return try observed.summary.snapshot(at: observed.at)
+            return try self.confirmedBalance(observed.summary, at: observed.at, scope: scope)
         }
+        throw WorkBuddyQuotaServiceError.requestUnavailable
+    }
+
+    private func confirmedBalance(_ summary: WorkBuddyPortalSummary, at date: Date, scope: UUID) throws -> QuotaSnapshot {
+        let snapshot = try summary.snapshot(at: date, accountScope: scope)
+        self.latestBalanceAt = max(self.latestBalanceAt, date)
+        return snapshot
+    }
+
+    private func ledgerLoginError(asOf date: Date) -> any Error {
+        if date < self.latestBalanceAt { return CancellationError() }
+        return self.handlePortalError(.authorizationRequired)
+    }
+
+    func fetchCreditLedger(asOf: Date, expectedAccountScope: UUID) async throws -> WorkBuddyCreditLedger {
+        guard !self.isAuthorizing else { throw WorkBuddyQuotaServiceError.authorizationInProgress }
+        guard let scope = self.currentAccountScope else {
+            throw WorkBuddyQuotaServiceError.authorizationRequired
+        }
+        guard scope == expectedAccountScope else { throw CancellationError() }
+
+        let generation = self.generation
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1150, height: 820), configuration: self.configuration(
+            observationScript: WorkBuddyPortalLedgerReader.script))
+        let navigation = WorkBuddyPortalNavigation(allowsLedgerDetails: true)
+        webView.navigationDelegate = navigation
+        defer { webView.stopLoading() }
+        webView.load(Self.portalRequest())
+
+        let started = ContinuousClock.now
+        let deadline = started + .seconds(25)
+        var best: WorkBuddyCreditLedger?
+        var openedDetails = false
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard generation == self.generation else { throw CancellationError() }
+            if let error = navigation.error {
+                if case .authorizationRequired = error { throw self.ledgerLoginError(asOf: asOf) }
+                if let best { return best }
+                throw error
+            }
+            if !webView.isLoading && (Self.isPortal(webView.url) || WorkBuddyPortalLedgerReader.isDetails(webView.url)) {
+                let result = try? await webView.callAsyncJavaScript(
+                    "return window.__tokenBarReadWorkBuddyLedger?.(asOf, canOpenDetails) ?? null",
+                    arguments: [
+                        "asOf": asOf.timeIntervalSince1970 * 1_000,
+                        "canOpenDetails": ContinuousClock.now >= started + .seconds(5),
+                    ], in: nil, contentWorld: .page)
+                try Task.checkCancellation()
+                guard generation == self.generation else { throw CancellationError() }
+                if let json = result as? String {
+                    let observation = try JSONDecoder().decode(WorkBuddyPortalLedgerReader.Observation.self, from: Data(json.utf8))
+                    if let ledger = observation.ledger(asOf: asOf) {
+                        best = best?.merging(with: ledger) ?? ledger
+                    }
+                    if observation.needsLogin == true {
+                        throw self.ledgerLoginError(asOf: asOf)
+                    }
+                    if observation.finished == true, let best { return best }
+                    if !openedDetails, observation.opensDetails == true, Self.isPortal(webView.url) {
+                        openedDetails = true
+                        webView.load(URLRequest(url: WorkBuddyPortalLedgerReader.detailsURL,
+                                                cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12))
+                    }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(350))
+        }
+        guard generation == self.generation else { throw CancellationError() }
+        if let best { return best }
         throw WorkBuddyQuotaServiceError.requestUnavailable
     }
 
     private func handlePortalError(_ error: WorkBuddyQuotaServiceError) -> WorkBuddyQuotaServiceError {
         if case .authorizationRequired = error {
+            self.generation = UUID()
             UserDefaults.standard.removeObject(forKey: Self.enablementKey)
+            UserDefaults.standard.removeObject(forKey: Self.scopeKey)
         }
         return error
     }
 
-    private func configuration(observesCredits: Bool) -> WKWebViewConfiguration {
+    private func configuration(observationScript: String? = nil) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = self.dataStore
-        if observesCredits {
+        if let observationScript {
             configuration.userContentController.addUserScript(WKUserScript(
-                source: Self.creditScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                source: observationScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         return configuration
     }
@@ -202,14 +288,22 @@ extension WorkBuddyAccountConnection: NSWindowDelegate, WKNavigationDelegate, WK
 
 @MainActor
 private final class WorkBuddyPortalNavigation: NSObject, WKNavigationDelegate {
+    private let allowsLedgerDetails: Bool
     private(set) var error: WorkBuddyQuotaServiceError?
+
+    init(allowsLedgerDetails: Bool = false) {
+        self.allowsLedgerDetails = allowsLedgerDetails
+    }
 
     func webView(
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction
     ) async -> WKNavigationActionPolicy {
         if navigationAction.targetFrame?.isMainFrame == false { return .allow }
         let url = navigationAction.request.url
-        if WorkBuddyAccountConnection.isPortal(url) { return .allow }
+        if WorkBuddyAccountConnection.isPortal(url)
+            || (self.allowsLedgerDetails && WorkBuddyPortalLedgerReader.isDetails(url)) {
+            return .allow
+        }
         self.error = WorkBuddyAccountConnection.isLogin(url) ? .authorizationRequired : .requestUnavailable
         return .cancel
     }
@@ -345,7 +439,8 @@ extension WorkBuddyAccountConnection {
         if (!isPortal()) return null;
         if (!summary) {
           const loginDialog = Array.from(document.querySelectorAll('[role="dialog"]'))
-            .some(dialog => /微信扫码登录|扫码登录|登录 WorkBuddy/.test(dialog.textContent ?? ""));
+            .some(dialog => dialog.getClientRects().length > 0 && !dialog.closest('[hidden], [aria-hidden="true"]')
+            && getComputedStyle(dialog).visibility === "visible" && /微信扫码登录|扫码登录|登录 WorkBuddy/.test(dialog.textContent ?? ""));
           return JSON.stringify({summary: null, needsLogin: needsLogin || loginDialog, invalidResponse});
         }
 
