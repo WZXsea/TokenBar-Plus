@@ -1,0 +1,338 @@
+{
+  "referenceVersion": "3f8ba9f",
+  "platform": "codex",
+  "nowMs": 10000,
+  "snapshot": {
+    "schemaVersion": 11,
+    "generatedAtMs": 10000,
+    "timezone": "UTC",
+    "today": {"tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0}, "costUsd": 0, "requestCount": 0, "sessionCount": 0, "averageGenerationTokensPerSecond": 700},
+    "sources": [
+      {
+        "platform": "claude",
+        "today": {"tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0}, "costUsd": 0, "requestCount": 0, "sessionCount": 0, "averageGenerationTokensPerSecond": 222},
+        "days": []
+      },
+      {
+        "platform": "codex",
+        "today": {"tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0}, "costUsd": 0, "requestCount": 0, "sessionCount": 0, "averageGenerationTokensPerSecond": 74, "generationMetrics": {"generatedTokens": 2220, "durationMs": 30000}},
+        "days": []
+      }
+    ],
+    "days": [],
+    "sessions": [
+      {
+        "id": "session",
+        "platform": "codex",
+        "startedAtMs": 0,
+        "endedAtMs": 10000,
+        "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+        "costUsd": 0,
+        "models": ["alpha", "beta"],
+        "requests": [
+          {
+            "id": "turn",
+            "platform": "codex",
+            "sessionId": "session",
+            "physicalSessionId": "main",
+            "isSubagent": false,
+            "model": "alpha",
+            "provider": "fixture",
+            "startedAtMs": 0,
+            "endedAtMs": 10000,
+            "durationMs": 10000,
+            "tokens": {"input": 0, "output": 9999, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+            "costUsd": 0,
+            "costSource": "unknown",
+            "modelDurationMs": 1000,
+            "contributions": [
+              {
+                "id": "a",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 6000,
+                "endedAtMs": 8000,
+                "durationMs": 2000,
+                "tokens": {"input": 0, "output": 20, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000,
+                "timeToFirstTokenMs": 50
+              },
+              {
+                "id": "child",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "child",
+                "isSubagent": true,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 6000,
+                "endedAtMs": 9500,
+                "durationMs": 3500,
+                "tokens": {"input": 0, "output": 9999, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000,
+                "contributions": [
+                  {
+                    "id": "child-leaf",
+                    "platform": "codex",
+                    "sessionId": "session",
+                    "physicalSessionId": "child",
+                    "isSubagent": true,
+                    "model": "alpha",
+                    "provider": "fixture",
+                    "startedAtMs": 7300,
+                    "endedAtMs": 9000,
+                    "durationMs": 1700,
+                    "tokens": {"input": 0, "output": 100, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                    "costUsd": 0,
+                    "costSource": "unknown",
+                    "modelDurationMs": 1000,
+                    "timeToFirstTokenMs": 300
+                  }
+                ]
+              },
+              {
+                "id": "b",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "beta",
+                "provider": "fixture",
+                "startedAtMs": 6000,
+                "endedAtMs": 8000,
+                "durationMs": 2000,
+                "tokens": {"input": 0, "output": 120, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 2000,
+                "timeToFirstTokenMs": 250
+              },
+              {
+                "id": "untimed",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 5500,
+                "endedAtMs": 9600,
+                "durationMs": 4100,
+                "tokens": {"input": 0, "output": 150, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "generationMetrics": {
+                  "generatedTokens": 91,
+                  "durationMs": 1000
+                }
+              },
+              {
+                "id": "a",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": " alpha ",
+                "provider": "fixture",
+                "startedAtMs": 6000,
+                "endedAtMs": 8000,
+                "durationMs": 2000,
+                "tokens": {"input": 0, "output": 30, "cacheRead": 0, "cacheWrite": 0, "reasoning": 10},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000,
+                "timeToFirstTokenMs": 0
+              },
+              {
+                "id": "earlier-start",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": " \n ",
+                "provider": "fixture",
+                "startedAtMs": 5000,
+                "endedAtMs": 8000,
+                "durationMs": 3000,
+                "tokens": {"input": 0, "output": -10, "cacheRead": 0, "cacheWrite": 0, "reasoning": 30},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              },
+              {
+                "id": "wrong-platform",
+                "platform": "claude",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 5000,
+                "endedAtMs": 9900,
+                "durationMs": 4900,
+                "tokens": {"input": 0, "output": 1000, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              },
+              {
+                "id": "future",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 5000,
+                "endedAtMs": 10001,
+                "durationMs": 5001,
+                "tokens": {"input": 0, "output": 1000, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              },
+              {
+                "id": "zero-output",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 5500,
+                "endedAtMs": 9700,
+                "durationMs": 4200,
+                "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              },
+              {
+                "id": "zero-duration",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 5500,
+                "endedAtMs": 9800,
+                "durationMs": 4300,
+                "tokens": {"input": 0, "output": 300, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 0
+              },
+              {
+                "id": "invalid-range",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 9900,
+                "endedAtMs": 9900,
+                "durationMs": 0,
+                "tokens": {"input": 0, "output": 300, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              }
+            ]
+          },
+          {
+            "id": "old",
+            "platform": "codex",
+            "sessionId": "session",
+            "physicalSessionId": "main",
+            "isSubagent": false,
+            "model": "alpha",
+            "provider": "fixture",
+            "startedAtMs": 0,
+            "endedAtMs": 2000,
+            "durationMs": 2000,
+            "tokens": {"input": 0, "output": 10, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+            "costUsd": 0,
+            "costSource": "unknown",
+            "modelDurationMs": 1000,
+            "timeToFirstTokenMs": -5
+          },
+          {
+            "id": "invalid-turn",
+            "platform": "codex",
+            "sessionId": "session",
+            "physicalSessionId": "main",
+            "isSubagent": false,
+            "model": "alpha",
+            "provider": "fixture",
+            "startedAtMs": 0,
+            "endedAtMs": 10001,
+            "durationMs": 10001,
+            "tokens": {"input": 0, "output": 9999, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+            "costUsd": 0,
+            "costSource": "unknown",
+            "modelDurationMs": 1000,
+            "contributions": [
+              {
+                "id": "wrapped-leaf",
+                "platform": "codex",
+                "sessionId": "session",
+                "physicalSessionId": "main",
+                "isSubagent": false,
+                "model": "alpha",
+                "provider": "fixture",
+                "startedAtMs": 8200,
+                "endedAtMs": 9900,
+                "durationMs": 1700,
+                "tokens": {"input": 0, "output": 300, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "costUsd": 0,
+                "costSource": "unknown",
+                "modelDurationMs": 1000
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "main": {
+      "latest": {"endedAtMs": 8000, "model": "alpha", "tokensPerSecond": 40.0, "isSubagent": false, "timeToFirstTokenMs": 0, "outputTokens": 40, "durationMs": 1000},
+      "averageTokensPerSecond": 40.0,
+      "points": [
+        {"endedAtMs": 2000, "model": "alpha", "tokensPerSecond": 10.0, "isSubagent": false, "timeToFirstTokenMs": null, "outputTokens": 10, "durationMs": 1000},
+        {"endedAtMs": 8000, "model": "未知模型", "tokensPerSecond": 30.0, "isSubagent": false, "timeToFirstTokenMs": null, "outputTokens": 30, "durationMs": 1000},
+        {"endedAtMs": 8000, "model": "beta", "tokensPerSecond": 60.0, "isSubagent": false, "timeToFirstTokenMs": 250, "outputTokens": 120, "durationMs": 2000},
+        {"endedAtMs": 8000, "model": "alpha", "tokensPerSecond": 40.0, "isSubagent": false, "timeToFirstTokenMs": 0, "outputTokens": 40, "durationMs": 1000}
+      ]
+    },
+    "subagents": {
+      "latest": {"endedAtMs": 9000, "model": "alpha", "tokensPerSecond": 100.0, "isSubagent": true, "timeToFirstTokenMs": 300, "outputTokens": 100, "durationMs": 1000},
+      "averageTokensPerSecond": 100.0,
+      "points": [
+        {"endedAtMs": 9000, "model": "alpha", "tokensPerSecond": 100.0, "isSubagent": true, "timeToFirstTokenMs": 300, "outputTokens": 100, "durationMs": 1000}
+      ]
+    },
+    "all": {
+      "latest": {"endedAtMs": 9000, "model": "alpha", "tokensPerSecond": 100.0, "isSubagent": true, "timeToFirstTokenMs": 300, "outputTokens": 100, "durationMs": 1000},
+      "averageTokensPerSecond": 50.0,
+      "points": [
+        {"endedAtMs": 2000, "model": "alpha", "tokensPerSecond": 10.0, "isSubagent": false, "timeToFirstTokenMs": null, "outputTokens": 10, "durationMs": 1000},
+        {"endedAtMs": 8000, "model": "未知模型", "tokensPerSecond": 30.0, "isSubagent": false, "timeToFirstTokenMs": null, "outputTokens": 30, "durationMs": 1000},
+        {"endedAtMs": 8000, "model": "beta", "tokensPerSecond": 60.0, "isSubagent": false, "timeToFirstTokenMs": 250, "outputTokens": 120, "durationMs": 2000},
+        {"endedAtMs": 8000, "model": "alpha", "tokensPerSecond": 40.0, "isSubagent": false, "timeToFirstTokenMs": 0, "outputTokens": 40, "durationMs": 1000},
+        {"endedAtMs": 9000, "model": "alpha", "tokensPerSecond": 100.0, "isSubagent": true, "timeToFirstTokenMs": 300, "outputTokens": 100, "durationMs": 1000}
+      ]
+    },
+    "todayTokensPerSecond": 74.0
+  }
+}

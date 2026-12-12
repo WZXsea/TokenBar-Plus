@@ -18,6 +18,7 @@ pub mod grok;
 pub mod memory;
 pub mod pricing;
 pub mod openrouter;
+pub mod speed;
 pub mod usage;
 pub mod workbuddy;
 pub mod zcode;
