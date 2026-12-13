@@ -48,6 +48,7 @@ let panelOpen = false;
 let panelLifecycleEvent = false;
 let panelMotion: Animation | undefined;
 let panelClosing = false;
+type PanelEntryOrigin = [number, number];
 let skinMotion: Animation | undefined;
 const darkMode = matchMedia("(prefers-color-scheme: dark)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -111,10 +112,10 @@ function modelDetails(lines: string[], className = "model-details muted small"):
   return node;
 }
 function notify(error: unknown) {
-  document.querySelector(".toast")?.remove();
+  app.querySelector(".toast")?.remove();
   const toast = el("div", "toast", String(error));
   toast.setAttribute("role", "status");
-  document.body.append(toast);
+  app.append(toast);
   setTimeout(() => toast.remove(), 4500);
 }
 async function copy(text: string) {
@@ -944,7 +945,7 @@ function render() {
   if (changingPage && current && renderedView && renderedPlatform) {
     scrollPositions.set(renderedView + ":" + renderedPlatform, current.scrollTop);
   }
-  if (!app.firstChild) app.append(header(), footer);
+  if (!footer.isConnected) app.append(header(), footer);
   const settingsReady = view === "settings" && data && !current?.querySelector("form");
   if (view === "dashboard") {
     const main = renderedView === "dashboard" && current ? current : el("main", "content dashboard");
@@ -994,9 +995,11 @@ window.addEventListener("keydown", event => {
   }
 });
 async function hidePanel() {
+  if (panelClosing) return;
+  let closing: Animation | undefined;
   if (!reducedMotion.matches && panelOpen && !document.hidden) {
     panelMotion?.cancel();
-    const closing = app.animate([
+    closing = app.animate([
       { opacity: 1, transform: "translateY(0)" },
       { opacity: 0, transform: "translateY(5px)" },
     ], { duration: 120, easing: "ease-in", fill: "forwards" });
@@ -1007,17 +1010,16 @@ async function hidePanel() {
   }
   try {
     await invoke("hide_panel");
-    panelLifecycleEvent = true;
-    panelHidden();
   } finally {
-    if (panelClosing) {
-      panelMotion?.cancel();
+    if (closing && panelMotion === closing) {
+      closing.cancel();
+      panelMotion = undefined;
       panelClosing = false;
     }
   }
 }
-function setPanelOpen(open: boolean) {
-  const needsEntry = !panelOpen || panelClosing;
+function setPanelOpen(open: boolean, origin?: PanelEntryOrigin | null) {
+  const needsEntry = !panelOpen;
   panelOpen = open;
   app.dataset.panelOpen = String(open);
   if (panelClosing) {
@@ -1030,11 +1032,12 @@ function setPanelOpen(open: boolean) {
     panelMotion = undefined;
     skinMotion?.cancel();
     stopYearReload();
-  } else if (needsEntry && !reducedMotion.matches) {
+  } else if (needsEntry && origin && !reducedMotion.matches) {
+    const transformOrigin = origin.map(value => `${value * 100}%`).join(" ");
     panelMotion = app.animate([
-      { opacity: 0, transform: "translateY(7px)" },
-      { opacity: 1, transform: "translateY(0)" },
-    ], { duration: 190, easing: "cubic-bezier(.2,.75,.25,1)" });
+      { opacity: .3, transform: "scale(.38)", transformOrigin },
+      { opacity: 1, transform: "scale(1)", transformOrigin },
+    ], { duration: 205, easing: "cubic-bezier(.2,.75,.25,1)", fill: "backwards" });
   }
   creditsPanel?.setOpen(open && view === "dashboard" && platform === "workbuddy" && creditsPanel.section.isConnected);
 }
@@ -1081,9 +1084,9 @@ async function start() {
     panelLifecycleEvent = true;
     panelHidden();
   });
-  await listen("panel-opened", async () => {
+  await listen<PanelEntryOrigin | null>("panel-opened", async event => {
     panelLifecycleEvent = true;
-    setPanelOpen(true);
+    setPanelOpen(true, event.payload);
     await readDashboard().catch(notify);
     if (!data?.refreshing && (!data?.snapshot || Date.now() - data.snapshot.generatedAtMs > 60000)) void invoke("refresh_dashboard");
   });
@@ -1092,6 +1095,9 @@ async function start() {
   await consumeSettingsRequest().catch(notify);
   if (data && view === "dashboard") render();
   const open = await getCurrentWindow().isVisible().catch(() => false);
-  if (open && !panelLifecycleEvent) setPanelOpen(true);
+  if (!panelLifecycleEvent) setPanelOpen(open);
 }
-void start().catch(error => { app.append(el("p", "notice error", "应用初始化失败：" + String(error))); });
+void start().catch(error => {
+  app.removeAttribute("data-panel-open");
+  app.append(el("p", "notice error", "应用初始化失败：" + String(error)));
+});

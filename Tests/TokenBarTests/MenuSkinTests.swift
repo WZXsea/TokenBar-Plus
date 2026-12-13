@@ -89,14 +89,26 @@ struct MenuSkinTests {
             let env = ProcessInfo.processInfo.environment
             settings.appearance.skin = env["TOKENBAR_DEMO_SKIN"].flatMap(TokenBarSkinID.init(rawValue:)) ?? .graphite
             settings.appearance.compact = env["TOKENBAR_DEMO_COMPACT"] == "1"
+            if env["TOKENBAR_TEST_SHORT_MENU"] == "1" {
+                settings.setDashboardSection(.recentSessions, isVisible: false)
+                settings.setDashboardSection(.activity, isVisible: false)
+            }
             model.scope = env["TOKENBAR_DEMO_SCOPE"].flatMap(DashboardScope.init(rawValue:)) ?? .codex
             await Task.yield()
-            let capture = MenuSkinCapture(menu: root, destination: URL(fileURLWithPath: path))
-            capture.capture(at: NSPoint(x: screen.visibleFrame.midX - 192, y: screen.visibleFrame.maxY - 12))
+            let capture = MenuSkinCapture(controller: controller, destination: URL(fileURLWithPath: path))
+            try await capture.capture(on: screen)
             #expect(capture.result == 0)
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                #expect(capture.animatedRows > 0)
+                #expect(capture.smallestScale < 0.85)
+                #expect(capture.anchorError < 0.5)
+                let start = try #require(capture.previewFrame)
+                let finish = try #require(capture.finalFrame)
+                #expect(abs(start.maxY - finish.maxY) <= 1)
+                #expect(abs(start.minX - finish.minX) <= 1)
+                #expect(capture.mainQueueActive)
             }
+            #expect(controller.menuPopForTesting.previewWindow == nil)
+            #expect(!controller.menuPopForTesting.isPresenting)
         }
     }
 
@@ -180,29 +192,45 @@ struct MenuSkinTests {
         }
     }
 
-    @Test("Menu layers enter once per opening and respect the system motion preference")
+    @Test("The entire pop scales about one point, starting at the first committed frame")
     func menuEntrance() throws {
+        let group = MenuPopPresenter.animation()
+        #expect(group.beginTime == 0)
+        #expect((0.15...0.25).contains(group.duration))
+        let animations = try #require(group.animations as? [CABasicAnimation])
+        let zoom = try #require(animations.first(where: { $0.keyPath == "transform.scale" }))
+        #expect(zoom.duration == group.duration)
+        #expect(try #require(zoom.fromValue as? Double) < 0.5)
+        #expect(zoom.toValue as? Int == 1)
+        let opacity = try #require(animations.first(where: { $0.keyPath == "opacity" }))
+        #expect(opacity.duration <= group.duration)
+    }
+
+    @Test("Cancelling an opening releases the preview and never opens the menu later")
+    func cancelPop() async throws {
         _ = NSApplication.shared
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 384, height: 40))
-        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
-        defer { window.close() }
-        let entrance = MenuEntrance()
-        entrance.begin()
-        entrance.show(view, index: 0)
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            #expect(view.layer?.animation(forKey: MenuEntrance.animationKey) == nil)
-            return
-        }
-        let animation = try #require(view.layer?.animation(forKey: MenuEntrance.animationKey))
-        #expect((0.15...0.25).contains(animation.duration))
-        view.layer?.removeAnimation(forKey: MenuEntrance.animationKey)
-        entrance.show(view, index: 2)
-        #expect(view.layer?.animation(forKey: MenuEntrance.animationKey) == nil)
-        entrance.end()
-        entrance.begin()
-        entrance.show(view, index: 0)
-        #expect(view.layer?.animation(forKey: MenuEntrance.animationKey) != nil)
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pop = MenuPopPresenter()
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "test", action: nil, keyEquivalent: "")
+        let row = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 40))
+        item.view = row
+        menu.addItem(item)
+        let priorParent = row.superview
+        let placement = try #require(MenuPopPlacement(
+            source: CGRect(x: -5000, y: -2000, width: 80, height: 24), clickX: -4980,
+            visibleFrame: CGRect(x: -5500, y: -2700, width: 1000, height: 700),
+            menuSize: CGSize(width: 220, height: 50)))
+        var results: [Bool] = []
+        pop.present(menu: menu, placement: placement, source: .zero, skin: .classic) { results.append($0) }
+        #expect(item.view === row)
+        #expect(row.superview === priorParent)
+        #expect(pop.previewLayer?.anchorPoint == CGPoint(x: placement.anchorX, y: 1))
+        pop.cancel()
+        pop.cancel()
+        try await Task.sleep(for: .milliseconds(260))
+        #expect(results == [false])
+        #expect(!pop.isPresenting)
+        #expect(pop.previewWindow == nil)
     }
 }

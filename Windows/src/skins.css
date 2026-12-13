@@ -61,7 +61,6 @@
 .skin-reset { margin: 0 0 6px; }
 
 /* Material and typographic tokens apply to the backing layer and the previews. */
-:root[data-skin]:not([data-skin=glass]),
 #app, .skin-surface { background-image: var(--skin-light, none); }
 #app, .skin-surface { isolation: isolate; position: relative; }
 #app::before, .skin-surface::before {
@@ -96,9 +95,6 @@
 }
 [data-decoration=rule] {
   --skin-light: linear-gradient(90deg, transparent 9px, color-mix(in srgb, var(--accent), transparent 84%) 9px 10px, transparent 10px);
-}
-[data-decoration=stripes] {
-  --skin-light: repeating-linear-gradient(120deg, transparent 0 6px, color-mix(in srgb, var(--accent), transparent 83%) 6px 7px, transparent 7px 10px);
 }
 [data-decoration=led] {
   --skin-light: radial-gradient(ellipse at 56% 35%, color-mix(in srgb, var(--accent), transparent 91%), transparent 72%);
@@ -181,6 +177,18 @@
   clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
 }
 :root[data-decoration=stripes] :is(.titlebar, .statusbar) { background: color-mix(in srgb, var(--bg), transparent 17%); }
+:root[data-decoration=stripes] .titlebar { position: relative; }
+:root[data-decoration=stripes] .titlebar::before,
+.skin-preview[data-decoration=stripes]::after {
+  content: ""; position: absolute; top: 2px; left: 12px; width: 4px; height: 4px;
+  background: var(--accent); box-shadow: 7px 0 var(--accent), 14px 0 var(--accent);
+  transform: skewX(-26deg); pointer-events: none;
+}
+.skin-preview[data-decoration=stripes]::after { left: 7px; height: 2px; }
+:root[data-decoration=stripes] :is(.dash-summary, .section-title) h2::before {
+  content: ""; display: inline-block; width: 2px; height: 10px;
+  margin-right: 5px; background: var(--accent); vertical-align: -1px;
+}
 :root[data-decoration=led] :is(.brand, .speed-number, .quota-balance strong),
 .skin-preview[data-decoration=led] .skin-preview-rate { text-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent), transparent 28%); }
 

@@ -118,14 +118,16 @@ fn show_panel(
     window: &tauri::WebviewWindow,
     anchor: Option<taskbar::Rect>,
 ) {
+    let was_hidden = window.is_visible().is_ok_and(|visible| !visible);
     if anchor.is_some() {
         restore_panel_bounds(app, window);
     }
-    let _ = lifecycle::fit_panel(window, anchor);
+    let origin = lifecycle::fit_panel(window, anchor).ok().flatten();
     let shown = window.show().is_ok();
     let _ = window.set_focus();
     diagnostics::record("panel-opened", serde_json::json!({"shown":shown}));
-    let _ = app.emit_to("main", "panel-opened", ());
+    let entry_origin = (was_hidden && shown).then(|| origin.unwrap_or([0.5, 1.0]));
+    let _ = app.emit_to("main", "panel-opened", entry_origin);
     if get_active_platform(app.clone()) == "workbuddy" {
         state(app).portal_wakeup.notify_one();
     }
@@ -955,7 +957,7 @@ async fn test_lifecycle_action(app: tauri::AppHandle, action: String) -> Result<
             let window = app.get_webview_window("main").ok_or("missing panel")?;
             panel_action(window, |panel| {
                 panel.set_size(tauri::LogicalSize::new(480.0, 620.0))?;
-                lifecycle::fit_panel(panel, None)
+                lifecycle::fit_panel(panel, None).map(|_| ())
             })
             .await
         }

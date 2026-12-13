@@ -121,6 +121,14 @@ async function verifyAppearance(connection, legacySettings, capture, report) {
       assert.equal(await connection.evaluate("getComputedStyle(document.querySelector('.provider-tabs .selected')).backgroundColor"),
         "rgba(0, 0, 0, 0)");
     }
+    if (id === "amber") {
+      assert.deepEqual(await connection.evaluate(`[
+        getComputedStyle(document.documentElement).backgroundImage,
+        getComputedStyle(document.querySelector('#app')).backgroundImage,
+        getComputedStyle(document.querySelector('.titlebar'), '::before').width,
+        getComputedStyle(document.querySelector('.dash-summary h2'), '::before').height,
+      ]`), ["none", "none", "4px", "10px"]);
+    }
     await capture("synthetic-" + id + "-dashboard");
     await connection.evaluate("document.querySelector('button[aria-label=设置]').click()");
     await until(() => connection.evaluate("!!document.querySelector('form [name=recentLimit]')"),
@@ -241,40 +249,99 @@ async function verifySettingsGeometry(connection, report) {
   report.push({ check: "native settings window geometry and restoration", outcome: "passed", original, expandedWidth: expected });
 }
 
-async function verifyPanelMotion(connection, report) {
+async function panelSurface(connection) {
+  const surface = await connection.evaluate(`(() => {
+    const app = document.querySelector('#app');
+    const background = node => {
+      const { backgroundColor, backgroundImage } = getComputedStyle(node);
+      return [backgroundColor, backgroundImage];
+    };
+    const { top, width, height } = app.getBoundingClientRect();
+    return {
+      page: [document.documentElement, document.body].map(background),
+      panelColor: background(app)[0], opacity: Number(getComputedStyle(app).opacity),
+      widthScale: width / app.offsetWidth, heightScale: height / app.offsetHeight,
+      top, emptyCorner: !app.contains(document.elementFromPoint(2, 2)),
+    };
+  })()`);
+  const transparent = ["rgba(0, 0, 0, 0)", "none"];
+  assert.deepEqual(surface.page, [transparent, transparent]);
+  assert.match(surface.panelColor, /^rgb\(/, "The panel skin must supply an opaque background");
+  return surface;
+}
+
+async function verifyRestingPanelSurface(connection) {
+  await until(() => connection.evaluate("document.querySelector('#app').dataset.panelOpen === 'true' && !document.querySelector('#app').getAnimations().length"),
+    "The panel did not settle to its visible surface");
+  assert.equal(await connection.rpc("TokenBar.getWebViewBackgroundAlpha", {}), 0, "WebView2's native background is opaque");
+  const { opacity, widthScale, heightScale, top } = await panelSurface(connection);
+  assert.equal(opacity, 1);
+  assert.equal(top, 0);
+  assert(Math.abs(widthScale - 1) < 0.01 && Math.abs(heightScale - 1) < 0.01);
+}
+
+async function verifyPanelMotion(connection, report, capture) {
   const visible = () => connection.invoke("plugin:window|is_visible", { label: "main" });
+  await verifyRestingPanelSurface(connection);
   await connection.evaluate(`{
     const app = document.querySelector('#app');
     const animate = app.animate;
-    window.syntheticPanelDurations = [];
+    window.syntheticPanelAnimations = [];
     app.animate = function (frames, options) {
       const result = animate.call(this, frames, options);
-      syntheticPanelDurations.push(result.effect.getTiming().duration);
+      const { duration } = result.effect.getTiming();
+      const keyframes = result.effect.getKeyframes();
+      syntheticPanelAnimations.push({ duration, keyframes });
+      if (duration === 205 && window.syntheticFreezeEntry) {
+        result.pause();
+        result.currentTime = 40;
+      }
       return result;
     };
   }`);
   const motion = value => connection.rpc("Emulation.setEmulatedMedia", {
     features: [{ name: "prefers-reduced-motion", value }],
   });
-  async function cycle() {
+  const animations = () => connection.evaluate("syntheticPanelAnimations");
+  async function cycle(checkTransition = false) {
     await connection.evaluate("document.querySelector('button[aria-label=收起到托盘]').click()");
     await until(async () => !await visible(), "The panel close control did not hide the native window");
     await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+    if (checkTransition) {
+      await until(() => connection.evaluate("document.querySelector('#app').getAnimations().some(animation => animation.playState === 'paused')"),
+        "WebView2 did not show the anchored popup frame");
+      const { opacity, widthScale, heightScale, top, emptyCorner } = await panelSurface(connection);
+      assert(widthScale > 0.38 && widthScale < 1 && Math.abs(widthScale - heightScale) < 0.01);
+      assert(opacity > 0.3 && opacity < 1 && top > 0 && emptyCorner);
+      await capture("synthetic-popup-opening");
+      await connection.evaluate("document.querySelector('#app').getAnimations().forEach(animation => animation.play())");
+    }
     await until(() => connection.evaluate("document.querySelector('#app').dataset.panelOpen === 'true' && !document.querySelector('#app').getAnimations().length"),
       "The native window did not finish its popup animation");
   }
   try {
     await motion("no-preference");
-    await cycle();
-    assert.deepEqual(await connection.evaluate("syntheticPanelDurations"), [120, 190]);
+    await connection.evaluate("window.syntheticFreezeEntry = true");
+    await cycle(true);
+    await connection.evaluate("delete window.syntheticFreezeEntry");
+    const animated = await animations();
+    assert.deepEqual(animated.map(animation => animation.duration), [120, 205]);
+    assert.deepEqual(animated[1].keyframes.map(frame => frame.transform), ["scale(0.38)", "scale(1)"]);
+    assert.deepEqual(animated[1].keyframes.map(frame => frame.opacity), ["0.3", "1"]);
+    assert.deepEqual(animated[1].keyframes.map(frame => frame.transformOrigin), ["50% 100%", "50% 100%"]);
+    await connection.invoke("test_lifecycle_action", { action: "open-panel" });
+    await selectPlatform(connection, "claude");
+    await selectPlatform(connection, "codex");
+    assert.deepEqual(await animations(), animated, "Reopening an already visible panel or switching platforms replayed the popup");
     await motion("reduce");
     await cycle();
-    assert.deepEqual(await connection.evaluate("syntheticPanelDurations"), [120, 190]);
+    assert.deepEqual(await animations(), animated);
+    await verifyRestingPanelSurface(connection);
   } finally {
-    await connection.evaluate("delete document.querySelector('#app').animate; delete window.syntheticPanelDurations");
+    await connection.evaluate("delete document.querySelector('#app').animate; delete window.syntheticPanelAnimations; delete window.syntheticFreezeEntry");
     await connection.rpc("Emulation.setEmulatedMedia", { features: [] });
   }
-  report.push({ check: "native popup and reduced motion", outcome: "passed" });
+  report.push({ check: "transparent WebView2 background, anchored popup, platform switches and reduced motion", outcome: "passed" });
 }
 
 export async function verifyDashboard(connection, legacyBytes, report) {
@@ -415,7 +482,7 @@ export async function verifyDashboard(connection, legacyBytes, report) {
 
   await capture("synthetic-dashboard");
   await verifySettingsGeometry(connection, report);
-  await verifyPanelMotion(connection, report);
+  await verifyPanelMotion(connection, report, capture);
 }
 
 export async function verifyRelaunch(connection) {
@@ -433,4 +500,5 @@ export async function verifyRelaunch(connection) {
     "The saved skin did not return after recreating the WebView");
   await selectPlatform(connection, "codex");
   await checkSavedLayout(connection);
+  await verifyRestingPanelSurface(connection);
 }

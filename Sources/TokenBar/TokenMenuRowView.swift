@@ -93,16 +93,20 @@ final class TokenMenuRowView: NSView, TokenMenuHighlighting, TokenBarSkinRow {
 
     override var allowsVibrancy: Bool { self.skin.isClassic }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        self.tokenBarMenuAttachmentChanged()
-    }
-
     func applySkin(_ skin: TokenBarSkinStyle) {
         guard self.skin != skin else { return }
         self.skin = skin
         self.updateColors()
         self.needsDisplay = true
+    }
+
+    func menuPreview() -> NSView {
+        let row = TokenMenuRowView(width: self.fixedWidth, compact: self.compact)
+        row.configure(title: self.titleField.stringValue, cost: nil, detail: "",
+                      trailing: self.trailingField.stringValue, showsChevron: self.showsChevron,
+                      badge: self.badgeField.isHidden ? nil : self.badgeField.stringValue)
+        row.applySkin(self.skin)
+        return row
     }
 
     override var intrinsicContentSize: NSSize {

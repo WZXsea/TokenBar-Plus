@@ -55,6 +55,8 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     private let showSettingsAction: () -> Void
     private let statusItem: NSStatusItem
     private let rootMenu = TokenBarMenu()
+    private let menuPop = MenuPopPresenter()
+    private var rootPrepared = false
     private let quotaPresentation = QuotaMenuPresentation()
     private let filterStore = DashboardFilterStore()
     private var statusLabelLayout: StatusLabelLayout?
@@ -142,7 +144,6 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.rootMenu.minimumWidth = Self.menuWidth
         self.rootMenu.delegate = self
         self.rootMenu.persistentActionDelegate = self
-        self.statusItem.menu = self.rootMenu
         self.configureStatusButton()
         self.model.updateBackgroundRefreshInterval(settings.backgroundRefreshDuration)
         self.model.updateStatisticsTimeZone(settings.statisticsTimeZone)
@@ -194,6 +195,9 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     }
 
     func tearDown() {
+        self.menuPop.cancel()
+        self.statusItem.button?.target = nil
+        self.statusItem.button?.action = nil
         self.systemAppearanceObserver = nil
         self.statusSpeedCarousel.stop()
         self.statusSpeedExpiryTask?.cancel()
@@ -215,16 +219,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
     func menuNeedsUpdate(_ menu: NSMenu) {
         defer { self.applyMenuSkin(menu) }
         if menu === self.rootMenu {
-            self.rootMenu.entrance.begin()
-            let requestedScope = self.nextMenuScopeOverride ?? self.scopeForCurrentStatusClick()
-            self.nextMenuScopeOverride = nil
-            if let requestedScope {
-                self.model.scope = requestedScope
-            }
-            if !self.visibleScopes.contains(self.model.scope) {
-                self.model.scope = .codex
-            }
-            self.rebuildRootMenu()
+            if !self.rootPrepared { self.prepareDashboard() }
             return
         }
 
@@ -247,7 +242,7 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.applyMenuSkin(menu)
         if menu === self.rootMenu {
             self.isRootMenuOpen = true
-            self.rootMenu.entrance.schedule(in: self.rootMenu)
+            self.menuPop.trackingBegan()
             self.quotaPresentation.openedAt = Date()
             self.statusSpeedCarousel.menuIsOpen = true
             self.installShortcutMonitor()
@@ -274,7 +269,6 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         }
         self.highlightedRows.removeValue(forKey: menuID)?.setMenuHighlighted(false)
         if menu === self.rootMenu {
-            self.rootMenu.entrance.end()
             self.isRootMenuOpen = false
             self.quotaPresentation.openedAt = nil
             self.quotaPresentation.workBuddyDetailsExpanded = false
@@ -314,10 +308,58 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
 
     private func configureStatusButton() {
         guard let button = self.statusItem.button else { return }
+        button.target = self
+        button.action = #selector(self.statusButtonPressed(_:))
+        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         self.statusSpeedCarousel.attach(to: button)
         self.updateStatusButton()
+    }
+
+    private func prepareDashboard() {
+        let requestedScope = self.nextMenuScopeOverride ?? self.scopeForCurrentStatusClick()
+        self.nextMenuScopeOverride = nil
+        if let requestedScope { self.model.scope = requestedScope }
+        if !self.visibleScopes.contains(self.model.scope) { self.model.scope = .codex }
+        self.rebuildRootMenu()
+    }
+
+    @objc private func statusButtonPressed(_ sender: NSStatusBarButton) {
+        guard let window = sender.window else { return }
+        guard !self.menuPop.isPresenting else { self.menuPop.cancel(); return }
+        guard !self.isRootMenuOpen else { self.rootMenu.cancelTracking(); return }
+        let event = NSApp.currentEvent
+        let keyboard = event?.type == .keyDown || event?.type == .keyUp
+        let mouse = keyboard || self.nextMenuScopeOverride != nil ? nil : NSEvent.mouseLocation
+        let clickedScreen = mouse.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
+        guard let screen = clickedScreen ?? window.screen ?? NSScreen.main else { return }
+        let frame = window.convertToScreen(sender.convert(sender.bounds, to: nil))
+        let source = MenuPopPlacement.sourceFrame(frame, mouse: mouse, visibleFrame: screen.visibleFrame)
+        if let mouse, let layout = self.statusLabelLayout, self.visibleScopes.count > 1 {
+            let point = CGPoint(x: mouse.x - source.minX, y: sender.bounds.midY)
+            self.nextMenuScopeOverride = layout.scope(at: point, in: sender.bounds, eventType: event?.type)
+        }
+        self.openDashboard(source: source, clickX: mouse?.x, visible: screen.visibleFrame, animate: !keyboard)
+    }
+
+    private func openDashboard(source: CGRect, clickX: CGFloat?, visible: CGRect, animate: Bool) {
+        let clicks = MenuPointerActivity()
+        self.statusItem.button?.highlight(true)
+        self.rootPrepared = true
+        self.prepareDashboard()
+        let placement = MenuPopPlacement(source: source, clickX: clickX, visibleFrame: visible,
+                                         menuSize: MenuPopPresenter.size(of: self.rootMenu))
+        let origin = placement?.menuOrigin ?? NSPoint(x: source.minX, y: source.minY)
+        let ready: (Bool) -> Void = { [weak self] show in
+            guard let self else { return }
+            if show { self.rootMenu.popUp(positioning: nil, at: origin, in: nil) }
+            self.rootPrepared = false
+            self.statusItem.button?.highlight(false)
+        }
+        guard animate, let placement else { ready(true); return }
+        self.menuPop.present(menu: self.rootMenu, placement: placement, source: source, clicks: clicks,
+                             skin: .current(settings: self.settings), completion: ready)
     }
 
     private var visibleScopes: [DashboardScope] {
@@ -1710,6 +1752,14 @@ final class TokenBarStatusItemController: NSObject, NSMenuDelegate, TokenBarMenu
         self.rootMenu
     }
 
+    var menuPopForTesting: MenuPopPresenter { self.menuPop }
+    var popupActiveForTesting: Bool { self.rootPrepared }
+
+    func presentMenuForTesting(source: CGRect, clickX: CGFloat, visibleFrame: CGRect) {
+        self.nextMenuScopeOverride = self.model.scope
+        self.openDashboard(source: source, clickX: clickX, visible: visibleFrame, animate: true)
+    }
+
     var filtersForTesting: DashboardFilters { self.filterStore[self.model.scope] }
 
     func rebuildRootMenuForTesting() {
@@ -2143,11 +2193,6 @@ private final class FixedMenuHostingView: NSHostingView<AnyView>, TokenBarSkinRo
         self.presentation.value = skin
         self.updateHeight(self.normalHeight)
         self.needsDisplay = true
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        self.tokenBarMenuAttachmentChanged()
     }
 
     @available(*, unavailable)

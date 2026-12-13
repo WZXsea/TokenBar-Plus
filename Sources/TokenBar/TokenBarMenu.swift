@@ -7,7 +7,6 @@ protocol TokenBarMenuPersistentActionDelegate: AnyObject {
 
 final class TokenBarMenu: NSMenu {
     weak var persistentActionDelegate: TokenBarMenuPersistentActionDelegate?
-    @MainActor private(set) lazy var entrance = MenuEntrance()
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard self.handlePersistentShortcut(event) else {
@@ -90,9 +89,13 @@ final class PersistentMenuActionRowView: NSView, TokenMenuHighlighting, TokenBar
 
     override var allowsVibrancy: Bool { self.skin.isClassic }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        self.tokenBarMenuAttachmentChanged()
+    func menuPreview() -> NSView {
+        let copy = PersistentMenuActionRowView(width: self.fixedWidth, title: self.titleField.stringValue,
+                                              systemImageName: "arrow.clockwise", shortcut: self.shortcutField.stringValue,
+                                              accessibilityHelp: "")
+        copy.iconView.image = self.iconView.image
+        copy.applySkin(self.skin)
+        return copy
     }
 
     func applySkin(_ skin: TokenBarSkinStyle) {

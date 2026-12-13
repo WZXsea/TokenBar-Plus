@@ -2,93 +2,12 @@ import AppKit
 import SwiftUI
 import TokenBarCore
 
-/// AppKit remains responsible for tracking, submenu placement, keyboard
-/// equivalents, window shadow and scrolling. Animate only our own layers.
-@MainActor
-final class MenuEntrance {
-    static let animationKey = "TokenBar.menuEntrance"
-    private var shown = Set<ObjectIdentifier>()
-    private var start: CFTimeInterval?
-    private var enabled = false
-    private var scheduled = false
-    private var generation = 0
-    private weak var activeMenu: TokenBarMenu?
-
-    func begin() {
-        self.generation &+= 1
-        self.activeMenu = nil
-        self.scheduled = false
-        self.shown.removeAll(keepingCapacity: true)
-        self.start = nil
-        self.enabled = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
-
-    func end() {
-        self.enabled = false
-        self.activeMenu = nil
-        self.scheduled = false
-        self.start = nil
-        self.shown.removeAll(keepingCapacity: true)
-    }
-
-    /// On a cold open SwiftUI can spend longer than the entire animation just
-    /// mounting charts. Start rows together in AppKit's menu tracking loop.
-    func schedule(in menu: TokenBarMenu) {
-        guard self.enabled, !self.scheduled else { return }
-        self.scheduled = true
-        self.activeMenu = menu
-        let generation = self.generation
-        RunLoop.main.perform(inModes: [.eventTracking]) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let menu = self.activeMenu, self.enabled, self.generation == generation else { return }
-                let rows = menu.items.filter { !$0.isHidden }.compactMap(\.view)
-                for (index, view) in rows.enumerated() { self.show(view, index: index) }
-                if self.shown.isEmpty { self.scheduled = false }
-            }
-        }
-    }
-
-    func show(_ view: NSView, index: Int) {
-        guard self.enabled, view.window != nil, self.shown.insert(ObjectIdentifier(view)).inserted else { return }
-        let now = CACurrentMediaTime()
-        if let start = self.start, now - start > 0.22 { return }
-        self.start = self.start ?? now
-        view.wantsLayer = true
-        guard let layer = view.layer else { return }
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.24
-        opacity.toValue = 1
-        let offset = CABasicAnimation(keyPath: "transform.translation.y")
-        offset.fromValue = view.isFlipped ? -7 : 7
-        offset.toValue = 0
-        let entry = CAAnimationGroup()
-        entry.animations = [opacity, offset]
-        entry.duration = 0.185
-        entry.timingFunction = CAMediaTimingFunction(controlPoints: 0.19, 0.77, 0.27, 1)
-        entry.beginTime = layer.convertTime(now, from: nil) + Double(min(7, max(0, index))) * 0.006
-        entry.fillMode = .backwards
-        layer.add(entry, forKey: Self.animationKey)
-    }
-}
-
 @MainActor
 protocol TokenBarSkinRow: AnyObject {
     func applySkin(_ skin: TokenBarSkinStyle)
 }
 
 extension RequestDetailMenuView: TokenBarSkinRow {}
-
-extension NSView {
-    @MainActor
-    func tokenBarMenuAttachmentChanged() {
-        guard self.window != nil else {
-            self.layer?.removeAnimation(forKey: MenuEntrance.animationKey)
-            return
-        }
-        guard let item = self.enclosingMenuItem, let menu = item.menu as? TokenBarMenu else { return }
-        menu.entrance.schedule(in: menu)
-    }
-}
 
 extension TokenBarSkinStyle {
     @MainActor
@@ -145,11 +64,6 @@ final class SkinMenuLabel: NSView, TokenMenuHighlighting, TokenBarSkinRow {
 
     override var allowsVibrancy: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        self.tokenBarMenuAttachmentChanged()
-    }
 
     func setMenuHighlighted(_ highlighted: Bool) {
         self.highlighted = highlighted

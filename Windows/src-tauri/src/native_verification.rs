@@ -8,8 +8,11 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager};
-use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
-use windows::core::HSTRING;
+use webview2_com::{
+    CallDevToolsProtocolMethodCompletedHandler,
+    Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller2, COREWEBVIEW2_COLOR},
+};
+use windows::core::{Interface, HSTRING};
 
 #[derive(Deserialize)]
 struct Request {
@@ -50,7 +53,8 @@ pub fn start(app: AppHandle) {
 fn dispatch(app: &AppHandle, request: Request) -> Result<Value, String> {
     if !matches!(
         request.method.as_str(),
-        "Runtime.evaluate"
+        "TokenBar.getWebViewBackgroundAlpha"
+            | "Runtime.evaluate"
             | "Page.captureScreenshot"
             | "Emulation.setEmulatedMedia"
             | "Emulation.setDeviceMetricsOverride"
@@ -72,6 +76,21 @@ fn dispatch(app: &AppHandle, request: Request) -> Result<Value, String> {
     let (sender, receiver) = mpsc::channel();
     window
         .with_webview(move |webview| {
+            if request.method == "TokenBar.getWebViewBackgroundAlpha" {
+                let mut color = COREWEBVIEW2_COLOR::default();
+                let result = unsafe {
+                    webview
+                        .controller()
+                        .cast::<ICoreWebView2Controller2>()
+                        .and_then(|controller| controller.DefaultBackgroundColor(&mut color))
+                };
+                let _ = sender.send(
+                    result
+                        .map(|_| color.A.to_string())
+                        .map_err(|e| e.to_string()),
+                );
+                return;
+            }
             let method = HSTRING::from(request.method);
             let params = HSTRING::from(request.params.to_string());
             let done = sender.clone();

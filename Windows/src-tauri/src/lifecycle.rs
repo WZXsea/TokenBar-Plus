@@ -161,7 +161,7 @@ pub fn test_geometry(window: &WebviewWindow) -> Option<serde_json::Value> {
 
 /// Use the destination monitor's work area and scale. A centered 760-point
 /// panel can otherwise extend underneath the taskbar on a 768-pixel display.
-pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<()> {
+pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<Option<[f64; 2]>> {
     let monitor = match anchor {
         Some(a) => window.monitor_from_point(
             (a.left + a.right) as f64 / 2.0,
@@ -170,11 +170,11 @@ pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<
         None => window.current_monitor()?,
     };
     let Some(monitor) = monitor else {
-        return Ok(());
+        return Ok(None);
     };
     let work = work_area(&monitor);
     if work.width() <= 0 || work.height() <= 0 {
-        return Ok(());
+        return Ok(None);
     }
     let size = window.outer_size()?;
     let scale = monitor.scale_factor();
@@ -201,7 +201,16 @@ pub fn fit_panel(window: &WebviewWindow, anchor: Option<Rect>) -> tauri::Result<
     if (width as u32, height as u32) != (size.width, size.height) {
         window.set_size(PhysicalSize::new(width as u32, height as u32))?;
     }
-    Ok(())
+    Ok(anchor.map(|anchor| panel_entry_origin(anchor, x, y, width, height)))
+}
+
+fn panel_entry_origin(anchor: Rect, x: i32, y: i32, width: i32, height: i32) -> [f64; 2] {
+    let horizontal = f64::from(anchor.left) + f64::from(anchor.width()) / 2.0 - f64::from(x);
+    let vertical = f64::from(anchor.top) + f64::from(anchor.height()) / 2.0 - f64::from(y);
+    [
+        (horizontal / f64::from(width)).clamp(0.0, 1.0),
+        (vertical / f64::from(height)).clamp(0.0, 1.0),
+    ]
 }
 
 #[cfg(test)]
@@ -225,6 +234,32 @@ mod tests {
             bottom: 768,
         };
         assert_eq!(panel_position(anchor, work, 576, 720), (-576, 0));
+    }
+
+    #[test]
+    fn entry_origin_tracks_the_trigger_on_each_work_area_edge() {
+        let work = Rect {
+            left: -1000,
+            top: 40,
+            right: 0,
+            bottom: 840,
+        };
+        let cases = [
+            ([-120, 840, -80, 880], [0.75, 1.0]),
+            ([-520, 0, -480, 40], [0.5, 0.0]),
+            ([-1040, 240, -1000, 280], [0.0, 0.04]),
+            ([0, 240, 40, 280], [1.0, 0.04]),
+        ];
+        for ([left, top, right, bottom], expected) in cases {
+            let anchor = Rect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let (x, y) = panel_position(anchor, work, 400, 500);
+            assert_eq!(panel_entry_origin(anchor, x, y, 400, 500), expected);
+        }
     }
 
     #[test]
